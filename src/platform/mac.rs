@@ -117,42 +117,47 @@ fn lsof_probes(files: &[PathBuf], pids: bool) -> Output {
 }
 
 /// macOS hides process environments, so there is no way to ask a running Claude
-/// which profile it uses. The profile's own open files are the reliable signal.
+/// which profile it uses. The profile's own open files and Chromium's
+/// SingletonLock symlink are the reliable signals, filtered to Claude's main binary.
 pub fn is_running(dir: &Path) -> bool {
-    let probes = probe_files(dir);
-    // One lsof invocation covers all three profile probes.  The old parallel
-    // fan-out launched three processes for every account status refresh.
-    !probes.is_empty() && lsof_probes(&probes, false).ok
+    !pids_for_profile(dir).is_empty()
+}
+
+fn singleton_lock_pid(dir: &Path) -> Option<String> {
+    let target = std::fs::read_link(dir.join("SingletonLock")).ok()?;
+    let text = target.to_string_lossy();
+    let (_, pid) = text.rsplit_once('-')?;
+    pid.parse::<u32>().ok().map(|v| v.to_string())
 }
 
 /// The Claude process holding a given profile directory. Helper processes turn up
 /// too, so the list is filtered down to the main binary; ending that takes its
 /// helpers with it.
 pub(crate) fn pids_for_profile(dir: &Path) -> Vec<String> {
+    let mut candidates = std::collections::BTreeSet::new();
+    if let Some(pid) = singleton_lock_pid(dir) {
+        candidates.insert(pid);
+    }
     let probes = probe_files(dir);
-    if probes.is_empty() {
+    if !probes.is_empty() {
+        let Output { ok, out } = lsof_probes(&probes, true);
+        if ok {
+            for line in out.lines().map(str::trim) {
+                if line.parse::<u32>().is_ok() {
+                    candidates.insert(line.to_owned());
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
         return vec![];
     }
-    let Output { ok, out } = lsof_probes(&probes, true);
-    if !ok {
-        return vec![];
-    }
-    let found: Vec<String> = out
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.parse::<u32>().is_ok())
-        .map(str::to_owned)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if found.is_empty() {
-        return found;
-    }
+    let joined: Vec<String> = candidates.into_iter().collect();
     // comm, not command: the executable alone. The full command line of every
     // account but the default one ends in --user-data-dir=…, not in the binary.
     let ps = run(
         "/bin/ps",
-        &["-o", "pid=,comm=", "-p", &found.join(",")],
+        &["-o", "pid=,comm=", "-p", &joined.join(",")],
         secs(8),
     );
     ps.out

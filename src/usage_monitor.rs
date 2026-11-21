@@ -641,12 +641,56 @@ pub fn refresh(account: &store::Account) -> Snapshot {
 /// The sole backend scheduler skips unconfigured, invalid, busy, recently
 /// attempted or blocked accounts. It never authorizes or opens a terminal.
 pub fn refresh_scheduled(account: &store::Account, interval: i64) -> Option<Snapshot> {
+    if auth_in_progress(&account.id) {
+        return None;
+    }
     let current = scope(account);
     let epoch = TRACKER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .begin_scheduled(&account.id, current.clone(), crate::now_ms(), interval)?;
     Some(finish_refresh(account, current, epoch))
+}
+
+fn auth_in_progress(id: &str) -> bool {
+    let lock_file = root(id).join(".auth.lock");
+    if !safe_path(&lock_file) || !lock_file.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_file)
+        else {
+            return false;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub fn purge(id: &str) {
+    TRACKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .remove(id);
+    let dir = root(id);
+    if safe_path(&dir) && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 fn finish_refresh(account: &store::Account, current: Scope, epoch: u64) -> Snapshot {

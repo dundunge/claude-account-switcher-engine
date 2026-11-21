@@ -116,9 +116,11 @@ def discover(config, target, engine):
         if directory.parent not in parents or not valid_profile_name(directory.name):
             raise BridgeError("UNEXPECTED_PROFILE_LOCATION")
         engine.safe_chain(directory)
-        if not directory.is_dir():
-            raise BridgeError("PROFILE_DIRECTORY_MISSING")
         seen_dirs.add(directory); seen_ids.add(identity)
+        if not directory.is_dir():
+            if directory == target:
+                raise BridgeError("PROFILE_DIRECTORY_MISSING")
+            continue
         target_seen |= directory == target
         root = directory / "claude-code-sessions"
         engine.safe_chain(root)
@@ -247,7 +249,74 @@ def switch_lock(engine, state):
         os.close(fd)
 
 
-def run(config, target, engine, dry_run=False):
+def _persist_runtime_config(engine, state_dir, value):
+    config_dir = state_dir / "case-runtime-configs"
+    engine.mkdir_private(config_dir)
+    data = engine.encoded(value)
+    mode = getattr(engine, 'NEW_FILE_MODE', 0o600)
+    runtime = config_dir / (hashlib.sha256(data).hexdigest() + '.json')
+    old = engine.read_file(runtime)
+    if old is None:
+        engine.atomic_write(runtime, engine.File(data, time.time_ns(), mode), creating=True)
+    elif old.data != data:
+        raise BridgeError("RUNTIME_CONFIG_CHANGED")
+    return runtime
+
+
+def _snapshot_config(config, engine, state_dir, projects_root, sid):
+    manifest_file = engine.read_file(state_dir / "snapshots" / sid / "manifest.json")
+    if manifest_file is None:
+        raise engine.SyncError("SNAPSHOT_NOT_FOUND", sid)
+    manifest = engine.parse(manifest_file.data)
+    if not isinstance(manifest, dict):
+        raise engine.SyncError("INVALID_MANIFEST", sid)
+    if manifest.get("schema_version") == 1:
+        if not config.get("source_config_path"):
+            raise BridgeError("SNAPSHOT_CONFIG_UNAVAILABLE")
+        return engine.Config.load(checked(config["source_config_path"]))
+    if manifest.get("schema_version") != 2:
+        raise engine.SyncError("INVALID_MANIFEST", sid)
+    legacy = engine.Config.load(checked(config["source_config_path"])) if config.get("source_config_path") else None
+    parents = [engine.absolute(p) for p in config.get("profiles_parents", [config.get("profiles_parent")])]
+    for parent in parents:
+        engine.safe_chain(parent)
+    partition_paths = manifest.get("partition_paths")
+    peers = manifest.get("partitions")
+    if not isinstance(partition_paths, dict) or not isinstance(peers, list) or not peers:
+        raise engine.SyncError("INVALID_MANIFEST", sid)
+    partitions = []
+    for peer in peers:
+        if not isinstance(peer, str) or peer not in partition_paths:
+            raise engine.SyncError("INVALID_MANIFEST", sid)
+        parts = peer.split("/")
+        if len(parts) != 3:
+            raise engine.SyncError("INVALID_MANIFEST", sid)
+        profile_key, account, org = parts
+        part_dir = engine.absolute(partition_paths[peer])
+        if part_dir.name != org or part_dir.parent.name != account:
+            raise engine.SyncError("INVALID_MANIFEST", sid)
+        index_root = part_dir.parent.parent
+        allowed_legacy = legacy is not None and index_root == legacy.index_root
+        allowed_case = (index_root.name == "claude-code-sessions"
+                        and valid_profile_name(index_root.parent.name)
+                        and index_root.parent.parent in parents)
+        if not (allowed_legacy or allowed_case):
+            raise BridgeError("UNEXPECTED_PROFILE_LOCATION")
+        partitions.append({
+            "profile": profile_key,
+            "index_root": str(index_root),
+            "account": account,
+            "organization": org,
+        })
+    return engine.Config.load_multi({
+        "schema_version": 2,
+        "projects_root": str(projects_root),
+        "state_dir": str(state_dir),
+        "partitions": partitions,
+    })
+
+
+def run(config, target, engine, dry_run=False, sync_only=False):
     if config.get("schema_version") != 1 or config.get("hook_enabled") is not True:
         raise BridgeError("CASE_SYNC_NOT_ENABLED")
     value, bootstrap, initialized = discover(config, target, engine)
@@ -256,12 +325,15 @@ def run(config, target, engine, dry_run=False):
         # checks, then let the user initialize the first/second official profile.
         pending = engine.Config(None, engine.absolute(value['projects_root']), engine.absolute(value['state_dir']), ())
         if engine.unfinished(pending): raise BridgeError('RECOVERY_REQUIRED')
-        if not dry_run:
-            graceful_close(engine)
-            if discover(config, target, engine)[0] != value:
-                raise BridgeError('PROFILE_SCOPE_CHANGED_RETRY')
+        if not dry_run and not sync_only:
+            with switch_lock(engine, pending.state_dir):
+                progress("waiting_exit")
+                graceful_close(engine)
+                if discover(config, target, engine)[0] != value:
+                    raise BridgeError('PROFILE_SCOPE_CHANGED_RETRY')
         return {'status': 'preview' if dry_run else 'unchanged', 'bootstrap': bootstrap,
-                'initialized_profiles': initialized, 'partition_count': len(value['partitions'])}
+                'initialized_profiles': initialized, 'partition_count': len(value['partitions']),
+                'operations': 0}
     c = engine.Config.load_multi(value)
     if engine.unfinished(c):
         raise BridgeError("RECOVERY_REQUIRED")
@@ -279,15 +351,65 @@ def run(config, target, engine, dry_run=False):
         fresh, bootstrap, initialized = discover(config, target, engine)
         if fresh != value:
             raise BridgeError("PROFILE_SCOPE_CHANGED_RETRY")
-        config_dir = c.state_dir / "case-runtime-configs"
-        engine.mkdir_private(config_dir)
-        data = engine.encoded(value)
-        runtime = config_dir / (hashlib.sha256(data).hexdigest() + '.json')
-        old = engine.read_file(runtime)
-        if old is None:
-            engine.atomic_write(runtime, engine.File(data, time.time_ns(), 0o600), creating=True)
-        elif old.data != data:
-            raise BridgeError("RUNTIME_CONFIG_CHANGED")
+        runtime = _persist_runtime_config(engine, c.state_dir, value)
+        progress("sync")
+        result = engine.apply(c, engine.build_plan(c))
+        output = {**result, **details, "runtime_config_path": str(runtime)}
+        engine.state_write(c.state_dir / 'case-last-result.json', output)
+        progress("completed")
+        return output
+
+
+def run_recover(config, target, engine, dry_run=False):
+    if config.get("schema_version") != 1 or config.get("hook_enabled") is not True:
+        raise BridgeError("CASE_SYNC_NOT_ENABLED")
+    value, bootstrap, initialized = discover(config, target, engine)
+    state_dir = engine.absolute(value['state_dir'])
+    projects_root = engine.absolute(value['projects_root'])
+    probe_cfg = engine.Config(None, projects_root, state_dir, ())
+    sids = engine.unfinished(probe_cfg)
+    if not sids:
+        return {"status": "preview" if dry_run else "unchanged", "recovered": False,
+                "rolled_back": [], "operations": 0, "bootstrap": bootstrap,
+                "initialized_profiles": initialized, "partition_count": len(value['partitions'])}
+    preview_ops = 0
+    plans = []
+    for sid in sids:
+        snap_cfg = _snapshot_config(config, engine, state_dir, projects_root, sid)
+        plan, _, _ = engine.restore_plan(snap_cfg, sid)
+        preview_ops += len(plan.operations)
+        plans.append((sid, snap_cfg))
+    if dry_run:
+        return {"status": "recover_preview", "rolled_back": sids,
+                "restore_operations": preview_ops, "partition_count": len(value['partitions'])}
+    with switch_lock(engine, state_dir):
+        progress("waiting_exit")
+        graceful_close(engine)
+        progress("validate")
+        sids = engine.unfinished(probe_cfg)
+        plans = []
+        for sid in sids:
+            snap_cfg = _snapshot_config(config, engine, state_dir, projects_root, sid)
+            engine.restore_plan(snap_cfg, sid)
+            plans.append((sid, snap_cfg))
+        progress("restore")
+        restore_ops = 0
+        rolled_back = []
+        for sid, snap_cfg in plans:
+            res = engine.restore(snap_cfg, sid)
+            restore_ops += res.get("operations", 0)
+            rolled_back.append(sid)
+        fresh, bootstrap, initialized = discover(config, target, engine)
+        details = {"bootstrap": bootstrap, "initialized_profiles": initialized,
+                   "partition_count": len(fresh['partitions']), "recovered": True,
+                   "rolled_back": rolled_back, "restore_operations": restore_ops}
+        if len(fresh['partitions']) < 2:
+            output = {"status": "unchanged", "operations": 0, **details}
+            engine.state_write(state_dir / 'case-last-result.json', output)
+            progress("completed")
+            return output
+        c = engine.Config.load_multi(fresh)
+        runtime = _persist_runtime_config(engine, c.state_dir, fresh)
         progress("sync")
         result = engine.apply(c, engine.build_plan(c))
         output = {**result, **details, "runtime_config_path": str(runtime)}
@@ -342,12 +464,48 @@ def run_repair(config, target, engine, orphan, dry_run=False):
     value, bootstrap, initialized = discover(config, target, engine)
     if bootstrap:
         raise BridgeError('REPAIR_REQUIRES_INITIALIZED_PROFILE')
-    c = engine.Config.load_multi(value)
-    if engine.unfinished(c):
-        raise BridgeError('RECOVERY_REQUIRED')
     local_id, entry = _repair_entry(orphan, engine)
     peer = _repair_partition(value, target)
     relative = peer + '/' + local_id + '.json'
+    if len(value['partitions']) == 1:
+        state_dir = engine.absolute(value['state_dir'])
+        projects_root = engine.absolute(value['projects_root'])
+        pending = engine.Config(None, projects_root, state_dir, ())
+        if engine.unfinished(pending):
+            raise BridgeError('RECOVERY_REQUIRED')
+        if dry_run:
+            return {'status': 'repair_preview', 'partition': peer, 'sessionId': local_id}
+        part = value['partitions'][0]
+        part_dir = engine.absolute(part['index_root']) / part['account'] / part['organization']
+        engine.safe_chain(part_dir)
+        dest = part_dir / (local_id + '.json')
+        if dest.exists():
+            raise engine.SyncError('SESSION_INDEX_ALREADY_EXISTS')
+        identities = {local_id, local_id[6:], entry['cliSessionId']}
+        for marker in part_dir.iterdir():
+            match = engine.DELETED.fullmatch(marker.name)
+            if match and match.group(1) in identities:
+                val = engine.read_file(marker)
+                if val is not None and type(engine.parse(val.data)) is int and engine.parse(val.data) > 0:
+                    raise engine.SyncError('SESSION_MARKED_DELETED')
+        if not engine.transcript_available(pending, entry['cliSessionId']):
+            raise engine.SyncError('TRANSCRIPT_MISSING')
+        with switch_lock(engine, state_dir):
+            engine.assert_stopped()
+            if discover(config, target, engine)[0] != value:
+                raise BridgeError('PROFILE_SCOPE_CHANGED_RETRY')
+            progress("sync")
+            mtime = entry['lastActivityAt']
+            stamp = mtime * 1_000_000 if mtime < 10**15 else mtime
+            mode = getattr(engine, 'NEW_FILE_MODE', 0o600)
+            engine.atomic_write(dest, engine.File(engine.encoded(entry), stamp, mode), creating=True)
+            output = {'status': 'completed', 'operations': 1, 'partition': peer, 'sessionId': local_id}
+            engine.state_write(state_dir / 'case-last-result.json', output)
+            progress("completed")
+            return output
+    c = engine.Config.load_multi(value)
+    if engine.unfinished(c):
+        raise BridgeError('RECOVERY_REQUIRED')
     if dry_run:
         return {'status': 'repair_preview', 'partition': peer, 'sessionId': local_id}
     with switch_lock(engine, c.state_dir):
@@ -355,12 +513,31 @@ def run_repair(config, target, engine, orphan, dry_run=False):
         fresh, fresh_bootstrap, fresh_initialized = discover(config, target, engine)
         if fresh != value or fresh_bootstrap:
             raise BridgeError('PROFILE_SCOPE_CHANGED_RETRY')
+        runtime = _persist_runtime_config(engine, c.state_dir, value)
         progress("sync")
         result = engine.rebuild(c, relative, entry)
-        output = {**result, 'partition': peer, 'sessionId': local_id}
+        output = {**result, 'partition': peer, 'sessionId': local_id, 'runtime_config_path': str(runtime)}
         engine.state_write(c.state_dir / 'case-last-result.json', output)
         progress("completed")
         return output
+
+
+def _record_error(config, engine, code, snapshot):
+    try:
+        if config and engine:
+            state = config.get('state_dir')
+            if not state and config.get('source_config_path'):
+                state = read_json(config['source_config_path']).get('state_dir')
+            if state:
+                state_dir = engine.absolute(state)
+                if state_dir.is_dir():
+                    engine.state_write(state_dir / 'case-last-error.json', {
+                        'at': int(time.time() * 1000),
+                        'code': code,
+                        'snapshot': snapshot,
+                    })
+    except Exception:
+        pass
 
 
 def main(argv=None):
@@ -368,17 +545,24 @@ def main(argv=None):
     parser.add_argument('--config', required=True)
     parser.add_argument('--target', required=True)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--sync-only', action='store_true')
     parser.add_argument('--repair', action='store_true')
+    parser.add_argument('--recover', action='store_true')
     args = parser.parse_args(argv)
+    config = engine = None
     try:
         config = read_json(args.config)
         check_bridge_hash(config)
         engine = load_engine(config)
+        if args.repair and args.recover:
+            raise BridgeError('INVALID_ARGUMENTS')
         if args.repair:
             orphan = json.load(sys.stdin)
             result = run_repair(config, Path(args.target), engine, orphan, args.dry_run)
+        elif args.recover:
+            result = run_recover(config, Path(args.target), engine, args.dry_run)
         else:
-            result = run(config, Path(args.target), engine, args.dry_run)
+            result = run(config, Path(args.target), engine, args.dry_run, args.sync_only)
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as error:
@@ -387,8 +571,10 @@ def main(argv=None):
             code = str(error)
         if not isinstance(code, str) or not re.fullmatch(r'[A-Z0-9_]{1,80}', code):
             code = 'INVALID_INPUT_OR_IO_FAILURE'
-        print(json.dumps({'status': 'blocked', 'code': code,
-                          'snapshot': getattr(error, 'snapshot', None)}))
+        snapshot = getattr(error, 'snapshot', None)
+        if not args.dry_run:
+            _record_error(config, engine, code, snapshot)
+        print(json.dumps({'status': 'blocked', 'code': code, 'snapshot': snapshot}))
         return 2
 
 

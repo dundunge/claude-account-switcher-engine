@@ -68,7 +68,7 @@ function renderBar () {
     : '')
   $tools.replaceChildren(
     S.view === 'list' ? h('button', { type: 'button', class: 'btn quiet', disabled: syncing || launching || quota.busy || !S.accounts.length, onclick: syncSessions, title: tr('正常退出 Claude 后同步所有账号的会话索引', 'Quit Claude normally, then sync every account session index') }, icon('refresh', 15), syncing ? tr('同步中…', 'Syncing…') : tr('同步会话', 'Sync sessions')) : '',
-    S.view === 'list' ? h('button', { type: 'button', class: 'btn quiet', disabled: quota.busy || !S.accounts.length, onclick: () => quota.refreshAll(), title: tr('直接刷新全部账号的额度', 'Refresh usage for every account') }, icon('refresh', 15), quota.refreshingAll ? tr('刷新中…', 'Refreshing…') : tr('刷新全部', 'Refresh all')) : '',
+    S.view === 'list' ? h('button', { type: 'button', class: 'btn quiet', disabled: syncing || launching || quota.busy || !S.accounts.length, onclick: () => quota.refreshAll(), title: tr('直接刷新全部账号的额度', 'Refresh usage for every account') }, icon('refresh', 15), quota.refreshingAll ? tr('刷新中…', 'Refreshing…') : tr('刷新全部', 'Refresh all')) : '',
     healthChip(),
     h('button', { type: 'button', class: 'icon-btn', 'aria-label': tr("设置", "Settings"), title: tf("设置 ({0})", "Settings ({0})", combo(',')), onclick: () => api.openSettings() }, icon('sliders', 17))
   )
@@ -78,12 +78,13 @@ function healthChip () {
   // The list only: elsewhere the bar holds a back button and the view's own state.
   const d = S.health
   if (!d || S.view !== 'list') return ''
+  const unfinished = (d.unfinishedSync || []).length
   const failing = d.accounts.filter(a => a.failures && !a.failures.resolved).length
   const lost = d.accounts.reduce((n, a) => n + a.orphans.length, 0)
-  if (!failing && !lost) return ''
-  return h('button', { type: 'button', class: `chip${failing ? ' danger' : ''}`, onclick: () => show('health') },
+  if (!unfinished && !failing && !lost) return ''
+  return h('button', { type: 'button', class: `chip${failing || unfinished ? ' danger' : ''}`, onclick: () => show('health') },
     icon('shieldAlert', 14, 2),
-    failing ? tr("会话保存异常", "Not saving sessions") : tf("{0} 待恢复", "{0} to restore", plural(lost, 'session')))
+    unfinished ? tr("同步待恢复", "Sync recovery needed") : failing ? tr("会话保存异常", "Not saving sessions") : tf("{0} 待恢复", "{0} to restore", plural(lost, 'session')))
 }
 
 // ----------------------------------------------------------------- list ---
@@ -156,6 +157,7 @@ function row (a, i) {
   const key = a.idx < 9 ? combo(String(a.idx + 1)) : ''
   const select = () => { S.sel = i; paintSel(false) }
   const state = quota.state(a)
+  const busy = Boolean(launching || (typeof syncing !== 'undefined' && syncing))
   return h('div', {
     class: 'row',
     role: 'listitem',
@@ -170,8 +172,8 @@ function row (a, i) {
   h('span', { class: 'row-text' }, h('span', { class: 'row-name', title: a.name }, a.name), h('span', { class: 'row-sub', title: subtitle(a) }, subtitle(a))),
   usageSummary(a.usage, state),
   h('div', { class: 'row-actions' },
-    h('button', { type: 'button', class: 'icon-btn row-refresh', disabled: state.pending || quota.refreshingAll, dataset: { action: 'refresh', accountId: a.id }, title: tf('仅刷新 {0} 的额度', 'Refresh usage for {0} only', a.name), 'aria-label': tf('刷新 {0} 的额度', 'Refresh usage for {0}', a.name), onclick: e => { e.stopPropagation(); select(); return quota.refresh(a.id) } }, icon('refresh', 15)),
-    h('button', { type: 'button', class: 'btn account-switch', disabled: launching, dataset: { action: 'switch', accountId: a.id }, title: tf('切换到 {0} ({1})', 'Switch to {0} ({1})', a.name, key), 'aria-label': tf('切换到 {0}', 'Switch to {0}', a.name), onclick: e => { e.stopPropagation(); select(); return launch(a) } }, tr('切换', 'Switch'))))
+    h('button', { type: 'button', class: 'icon-btn row-refresh', disabled: busy || state.pending || quota.refreshingAll, dataset: { action: 'refresh', accountId: a.id }, title: tf('仅刷新 {0} 的额度', 'Refresh usage for {0} only', a.name), 'aria-label': tf('刷新 {0} 的额度', 'Refresh usage for {0}', a.name), onclick: e => { e.stopPropagation(); select(); return quota.refresh(a.id) } }, icon('refresh', 15)),
+    h('button', { type: 'button', class: 'btn account-switch', disabled: busy, dataset: { action: 'switch', accountId: a.id }, title: tf('切换到 {0} ({1})', 'Switch to {0} ({1})', a.name, key), 'aria-label': tf('切换到 {0}', 'Switch to {0}', a.name), onclick: e => { e.stopPropagation(); select(); return launch(a) } }, tr('切换', 'Switch'))))
 }
 
 function paintSel (scroll = true) {
@@ -199,6 +201,7 @@ async function launch (a) {
   if (launching || syncing) return toast(tr("正在执行会话操作，请稍候。", "A session operation is already in progress. Please wait."))
   launching = true
   activeLaunchId = a.id
+  renderBar()
   if (S.view === 'list') renderRows()
   toast(tr("等待 Claude 退出…", "Waiting for Claude to quit…"))
   try {
@@ -213,6 +216,7 @@ async function launch (a) {
   } finally {
     launching = false
     activeLaunchId = null
+    renderBar()
     if (S.view === 'list') renderRows()
   }
 }
@@ -221,6 +225,7 @@ async function syncSessions () {
   if (syncing || launching) return toast(tr("正在执行会话操作，请稍候。", "A session operation is already in progress. Please wait."))
   syncing = true
   renderBar()
+  if (S.view === 'list') renderRows()
   toast(tr("等待 Claude 退出…", "Waiting for Claude to quit…"))
   try {
     const res = await api.syncSessions()
@@ -235,13 +240,41 @@ async function syncSessions () {
     toast(tr("会话同步失败，请检查同步状态。", "Session sync failed. Review session health."), 'error')
   } finally {
     syncing = false
-    if (S.view === 'list') renderBar()
+    renderBar()
+    if (S.view === 'list') renderRows()
+  }
+}
+
+async function recoverSync () {
+  if (syncing || launching) return toast(tr("正在执行会话操作，请稍候。", "A session operation is already in progress. Please wait."))
+  syncing = true
+  renderBar()
+  if (S.view === 'health') viewHealth()
+  toast(tr("等待 Claude 退出…", "Waiting for Claude to quit…"))
+  try {
+    const res = await api.recoverSync()
+    if (res?.error) return toast(res.error, 'error')
+    if (res?.ok !== true) return toast(tr("快照恢复未完成，请检查同步状态。", "Snapshot recovery did not complete. Review session health."), 'error')
+    const operations = Number.isFinite(res.operations) ? res.operations : 0
+    toast(operations
+      ? tf("已按快照恢复并完成同步：{0} 项索引变更。", "Snapshot recovered and synced: {0} index changes.", operations)
+      : tr("已按快照恢复，会话索引已对齐。", "Snapshot recovered; session indexes are up to date."))
+    setHealth(await api.scanHealth())
+    await refresh()
+  } catch (e) {
+    toast(tr("快照恢复失败，请检查同步状态。", "Snapshot recovery failed. Review session health."), 'error')
+  } finally {
+    syncing = false
+    renderBar()
+    if (S.view === 'health') viewHealth()
+    else if (S.view === 'list') renderRows()
   }
 }
 
 const launchStageText = stage => ({
   waiting_exit: tr('等待 Claude 退出…', 'Waiting for Claude to quit…'),
   validate: tr('校验同步范围…', 'Validating the sync scope…'),
+  restore: tr('正在按快照回滚…', 'Rolling back snapshot…'),
   sync: tr('同步会话索引…', 'Syncing session indexes…'),
   launching: tr('正在启动 Claude…', 'Launching Claude…'),
   completed: tr('已完成', 'Completed'),
@@ -251,6 +284,7 @@ const launchStageText = stage => ({
 const syncStageText = stage => ({
   waiting_exit: tr('等待 Claude 退出…', 'Waiting for Claude to quit…'),
   validate: tr('校验同步范围…', 'Validating the sync scope…'),
+  restore: tr('正在按快照回滚…', 'Rolling back snapshot…'),
   sync: tr('同步会话索引…', 'Syncing session indexes…'),
   completed: tr('会话同步已完成', 'Session sync complete'),
   error: tr('会话同步被阻止，保留可恢复状态。', 'Session sync was blocked; recoverable state was kept.')
@@ -579,18 +613,25 @@ function viewHealth () {
     return
   }
 
+  const unfinished = d.unfinishedSync || []
   const failing = d.accounts.filter(a => a.failures && !a.failures.resolved)
   const lost = d.accounts.reduce((n, a) => n + a.orphans.length, 0)
-  const summary = failing.length
-    ? h('div', { class: 'notice danger', role: 'status' }, icon('shieldAlert', 18, 2), h('div', {},
-      h('strong', {}, tf("以下账号无法保存会话：{0}", "Claude is not saving sessions for {0}", failing.map(a => a.name).join('、'))),
-      tr("修复前，新会话可能只保存在内存中，重启后会丢失。", "Until this is fixed, new sessions live only in memory and vanish when Claude restarts.")))
-    : lost
-      ? h('div', { class: 'notice warn', role: 'status' }, icon('shieldAlert', 18, 2), h('div', {},
-        h('strong', {}, tf("Claude 列表缺少 {0}", "{0} missing from Claude’s list", plural(lost, 'session'))),
-        tr("正文仍在。恢复索引后，重启对应账号即可重新显示。", "The conversations survived. Restore the entries, then restart those accounts to see them again.")))
-      : h('div', { class: 'notice ok', role: 'status' }, icon('shieldOk', 18, 2), h('div', {},
-        h('strong', {}, tr("会话保存正常", "Everything is being saved")), tr("每 2 分钟检查一次，发现异常会提醒。", "Checked every 2 minutes. You are told the moment that changes.")))
+  const summary = unfinished.length
+    ? h('div', { class: 'notice danger', role: 'status' }, icon('shieldAlert', 18, 2), h('div', { class: 'grow' },
+      h('strong', {}, tr("存在未完成的会话同步快照", "Unfinished session sync snapshot detected")),
+      tr("上次切号或同步被中断。点击右侧按钮将正常退出 Claude、按快照无损回滚未完成写入并重新对齐全部账号。", "A previous switch or sync was interrupted. Recovering quits Claude normally, rolls back partial writes losslessly, and re-syncs all profiles."),
+      h('div', { class: 'path' }, unfinished.map(u => `${u.id} (${u.state}, ${u.operations} ops)`).join(' · '))),
+    h('button', { type: 'button', class: 'btn primary', disabled: syncing || launching, onclick: recoverSync }, syncing ? tr("恢复中…", "Recovering…") : tr("恢复并同步", "Recover & sync")))
+    : failing.length
+      ? h('div', { class: 'notice danger', role: 'status' }, icon('shieldAlert', 18, 2), h('div', {},
+        h('strong', {}, tf("以下账号无法保存会话：{0}", "Claude is not saving sessions for {0}", failing.map(a => a.name).join('、'))),
+        tr("修复前，新会话可能只保存在内存中，重启后会丢失。", "Until this is fixed, new sessions live only in memory and vanish when Claude restarts.")))
+      : lost
+        ? h('div', { class: 'notice warn', role: 'status' }, icon('shieldAlert', 18, 2), h('div', {},
+          h('strong', {}, tf("Claude 列表缺少 {0}", "{0} missing from Claude’s list", plural(lost, 'session'))),
+          tr("正文仍在。恢复索引后，重启对应账号即可重新显示。", "The conversations survived. Restore the entries, then restart those accounts to see them again.")))
+        : h('div', { class: 'notice ok', role: 'status' }, icon('shieldOk', 18, 2), h('div', {},
+          h('strong', {}, tr("会话保存正常", "Everything is being saved")), tr("每 2 分钟检查一次，发现异常会提醒。", "Checked every 2 minutes. You are told the moment that changes.")))
 
   const sections = d.accounts.map(healthAccount)
   const unlogged = d.accounts.some(x => !x.logExists && !findAccount(x.id)?.isDefault)
@@ -628,7 +669,17 @@ function healthAccount (x) {
 }
 
 function orphanCard (x, o) {
-  const btn = h('button', { type: 'button', class: 'btn primary', title: tr("重建遗失的会话索引，使会话重新显示", "Rebuild the entry Claude lost, so the session is listed again") }, tr("恢复", "Restore"))
+  const canRestore = Boolean(x.canRebuild && o.cwd)
+  const btn = h('button', {
+    type: 'button',
+    class: 'btn primary',
+    disabled: !canRestore,
+    title: !x.canRebuild
+      ? tr("请先初始化此账号的唯一索引目录后再恢复", "Initialize a single session index partition for this profile before restoring")
+      : !o.cwd
+        ? tr("正文中缺少会话工作目录，无法自动重建索引", "Transcript has no working folder, so the index cannot be rebuilt automatically")
+        : tr("重建遗失的会话索引，使会话重新显示", "Rebuild the entry Claude lost, so the session is listed again")
+  }, tr("恢复", "Restore"))
   const card = h('div', { class: 'card orphan' },
     h('div', { class: 'card-body' },
       h('div', { class: 'label' }, o.title),
@@ -694,7 +745,8 @@ async function viewSetup () {
 }
 
 async function finish (picked) {
-  await api.adopt(picked.map(f => ({ name: f.name.trim(), dir: f.dir })))
+  const res = await api.adopt(picked.map(f => ({ name: f.name.trim(), dir: f.dir })))
+  if (res?.error) return toast(res.error, 'error')
   await refresh()
 }
 

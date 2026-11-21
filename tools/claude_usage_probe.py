@@ -82,7 +82,10 @@ def environment(config, workspace):
     # explicit caller routing (including ALL_PROXY) authoritative when present.
     if not any(env.get(k) for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
                                     'http_proxy', 'https_proxy', 'all_proxy')):
-        env.update(system_proxy_environment())
+        injected = system_proxy_environment()
+        if injected and not any(env.get(k) for k in ('NO_PROXY', 'no_proxy')):
+            env['NO_PROXY'] = 'localhost,127.0.0.1,::1'
+        env.update(injected)
     # The broad nonessential-traffic switch also blocks /api/oauth/usage in
     # current official CLI versions. Disable telemetry/reporting individually.
     env.update(CLAUDE_CONFIG_DIR=str(config), PWD=str(workspace),

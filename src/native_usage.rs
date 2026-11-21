@@ -71,6 +71,13 @@ pub fn read(id: &str, profile: &Path) -> Option<usage::Usage> {
     usage::newest_reading(usage::read(profile), cached_at(&cache_path(id), profile))
 }
 
+pub fn purge(id: &str) {
+    let file = cache_path(id);
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn persist(
     id: &str,

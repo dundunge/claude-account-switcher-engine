@@ -65,19 +65,24 @@ impl Places {
 // ------------------------------------------------------------------ file io ---
 
 /// At most `bytes` from the start (or the end) of a file, as text — without
-/// pulling in a 14 MB transcript. A file that is not there reads as empty.
-fn read_part(file: &Path, bytes: u64, from_end: bool) -> String {
+/// pulling in a 14 MB transcript. Also answers whether the read was truncated.
+fn read_part_checked(file: &Path, bytes: u64, from_end: bool) -> (String, bool) {
     let Ok(mut f) = std::fs::File::open(file) else {
-        return String::new();
+        return (String::new(), false);
     };
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let len = bytes.min(size);
+    let truncated = size > bytes;
     if from_end && f.seek(SeekFrom::Start(size - len)).is_err() {
-        return String::new();
+        return (String::new(), false);
     }
     let mut buf = Vec::with_capacity(len as usize);
     let _ = f.take(len).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+fn read_part(file: &Path, bytes: u64, from_end: bool) -> String {
+    read_part_checked(file, bytes, from_end).0
 }
 
 // Split on either ending: Claude writes this log on Windows too, and a stray \r
@@ -87,16 +92,25 @@ fn lines(text: &str) -> Vec<&str> {
     text.lines().filter(|l| !l.is_empty()).collect()
 }
 
-/// A partial read almost always slices a line in half at one end, so the last
-/// line is dropped, and the first too when reading from the end.
-fn parse_jsonl(text: &str, skip_first: bool) -> Vec<Value> {
+fn parse_jsonl_window(text: &str, drop_first: bool, drop_last: bool) -> Vec<Value> {
     let ls = lines(text);
-    let end = if ls.len() > 1 { ls.len() - 1 } else { ls.len() };
-    ls.get(usize::from(skip_first)..end)
+    let end = if drop_last && ls.len() > 1 {
+        ls.len() - 1
+    } else {
+        ls.len()
+    };
+    ls.get(usize::from(drop_first)..end)
         .unwrap_or_default()
         .iter()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+/// A partial read almost always slices a line in half at one end, so the last
+/// line is dropped, and the first too when reading from the end.
+#[cfg(test)]
+fn parse_jsonl(text: &str, skip_first: bool) -> Vec<Value> {
+    parse_jsonl_window(text, skip_first, true)
 }
 
 fn ms(t: std::io::Result<std::time::SystemTime>) -> f64 {
@@ -391,19 +405,28 @@ struct Transcript {
 
 /// Pull the details needed to rebuild an index entry, reading only the ends of the file.
 fn describe_transcript(file: &Path) -> Option<Transcript> {
-    let head = parse_jsonl(&read_part(file, 65536, false), false);
-    let tail = parse_jsonl(&read_part(file, 262144, true), true);
+    let (head_raw, head_truncated) = read_part_checked(file, 65536, false);
+    let head = parse_jsonl_window(&head_raw, false, head_truncated);
+    let tail = if head_truncated {
+        let (tail_raw, tail_truncated) = read_part_checked(file, 262144, true);
+        parse_jsonl_window(&tail_raw, tail_truncated, false)
+    } else {
+        Vec::new()
+    };
     let stat = std::fs::metadata(file).ok()?;
     let both = || head.iter().chain(&tail);
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let model_source = if tail.is_empty() { &head } else { &tail };
 
     Some(Transcript {
-        title: head
-            .iter()
+        title: both()
             .find(|r| r["type"] == "custom-title")
             .and_then(|r| text(&r["customTitle"])),
         cwd: both().find_map(|r| text(&r["cwd"])),
-        model: tail.iter().rev().find_map(|r| text(&r["message"]["model"])),
+        model: model_source
+            .iter()
+            .rev()
+            .find_map(|r| text(&r["message"]["model"])),
         created_at: both()
             .find_map(|r| r["timestamp"].as_str().filter(|s| !s.is_empty()))
             .and_then(parse_iso)
@@ -531,26 +554,33 @@ impl AccountHealth {
 pub struct Scan {
     pub accounts: Vec<AccountHealth>,
     pub transcript_count: usize,
+    pub unfinished_sync: Vec<crate::local_sync::UnfinishedSnapshot>,
 }
 
 impl Scan {
-    /// What is worth acting on: every orphan, and each failure still happening. A
-    /// resolved failure is history.
+    /// What is worth acting on: unfinished sync snapshots, every orphan, and each
+    /// failure still happening. A resolved failure is history.
     pub fn issue_count(&self) -> usize {
-        self.accounts
-            .iter()
-            .map(|a| a.orphans.len() + usize::from(a.failing()))
-            .sum()
+        self.unfinished_sync.len()
+            + self
+                .accounts
+                .iter()
+                .map(|a| a.orphans.len() + usize::from(a.failing()))
+                .sum::<usize>()
     }
 }
 
 fn scan_account(
     account: &Account,
+    entries: &[Entry],
+    shared_known_cli: &HashSet<&str>,
+    shared_known_local: &HashSet<&str>,
+    all_accounts: &[Account],
     transcripts: &HashMap<String, PathBuf>,
     places: &Places,
 ) -> (Log, Vec<Orphan>) {
     let log = read_log(&account.dir, places);
-    let entries = index_entries(&account.dir);
+    let using_shared_log = log.file == places.shared_log;
     let known: HashSet<&str> = entries
         .iter()
         .filter_map(|e| e.cli_session_id.as_deref())
@@ -567,7 +597,14 @@ fn scan_account(
         .mappings
         .iter()
         .filter(|(cli, local)| {
-            !known.contains(cli.as_str())
+            let in_sibling = using_shared_log
+                && (shared_known_cli.contains(cli.as_str())
+                    || shared_known_local.contains(local.as_str())
+                    || all_accounts
+                        .iter()
+                        .any(|other| deletion_marked(&other.dir, local, cli)));
+            !in_sibling
+                && !known.contains(cli.as_str())
                 && !known_local.contains(local.as_str())
                 && !deletion_marked(&account.dir, local, cli)
         })
@@ -603,10 +640,30 @@ fn scan_account(
 
 pub fn scan(accounts: &[Account], backup_root: &Path, places: &Places) -> Scan {
     let transcripts = transcript_index(&places.projects);
-    let accounts = accounts
+    let all_entries: Vec<Vec<Entry>> = accounts.iter().map(|a| index_entries(&a.dir)).collect();
+    let shared_known_cli: HashSet<&str> = all_entries
         .iter()
-        .map(|a| {
-            let (log, orphans) = scan_account(a, &transcripts, places);
+        .flatten()
+        .filter_map(|e| e.cli_session_id.as_deref())
+        .collect();
+    let shared_known_local: HashSet<&str> = all_entries
+        .iter()
+        .flatten()
+        .filter_map(|e| e.session_id.as_deref())
+        .collect();
+    let scanned_accounts = accounts
+        .iter()
+        .zip(&all_entries)
+        .map(|(a, entries)| {
+            let (log, orphans) = scan_account(
+                a,
+                entries,
+                &shared_known_cli,
+                &shared_known_local,
+                accounts,
+                &transcripts,
+                places,
+            );
             let storage = storage_health(&a.dir);
             let failures = log.failures.last().map(|last| Failures {
                 count: log.failures.len(),
@@ -622,14 +679,15 @@ pub fn scan(accounts: &[Account], backup_root: &Path, places: &Places) -> Scan {
                 storage,
                 failures,
                 orphans,
-                can_rebuild: target_namespace(&a.dir).is_some(),
+                can_rebuild: namespaces(&a.dir).len() == 1,
                 backups: backup_summary(a, backup_root),
             }
         })
         .collect();
     Scan {
-        accounts,
+        accounts: scanned_accounts,
         transcript_count: transcripts.len(),
+        unfinished_sync: Vec::new(),
     }
 }
 
@@ -956,5 +1014,37 @@ mod tests {
             "a single line is kept whole"
         );
         assert_eq!(stamp().len(), "2026-08-12T10-00-00-000Z".len());
+    }
+
+    #[test]
+    fn complete_two_line_transcript_keeps_model_on_second_line() {
+        let f = Fixture::new();
+        std::fs::write(
+            f.places.projects.join(format!("proj/{CLI_ID}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type": "user", "cwd": f.root.join("work"), "timestamp": "2026-08-12T10:00:00Z"}),
+                serde_json::json!({"type": "assistant", "message": {"model": "claude-opus-4-7"}, "timestamp": "2026-08-12T10:05:00Z"})
+            ),
+        )
+        .unwrap();
+        let main = f.find("default");
+        assert_eq!(main.orphans.len(), 1);
+        assert_eq!(main.orphans[0].model.as_deref(), Some("claude-opus-4-7"));
+    }
+
+    #[test]
+    fn shared_log_session_indexed_in_sibling_profile_is_not_a_main_orphan() {
+        let f = Fixture::new();
+        let sibling_ns = f
+            .root
+            .join("Support/Claude-Unopened/claude-code-sessions/acct2/org2");
+        std::fs::create_dir_all(&sibling_ns).unwrap();
+        std::fs::write(
+            sibling_ns.join("local_abc.json"),
+            format!("{{\"sessionId\":\"local_abc\",\"cliSessionId\":\"{CLI_ID}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(f.find("default").orphans.len(), 0);
     }
 }

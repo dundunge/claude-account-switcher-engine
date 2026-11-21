@@ -26,6 +26,7 @@ mod usage_schedule;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -99,9 +100,66 @@ fn session_count(dir: &Path) -> usize {
         .filter(|f| {
             let n = f.file_name();
             let n = n.to_string_lossy();
-            n.starts_with("local_") && n.ends_with(".json")
+            n.starts_with("local_") && n.ends_with(".json") && !is_archived_failed_side_session(f)
         })
         .count()
+}
+
+type SideSessionStamp = (Option<SystemTime>, u64, bool);
+
+static SIDE_SESSION_CACHE: LazyLock<Mutex<std::collections::HashMap<PathBuf, SideSessionStamp>>> =
+    LazyLock::new(Default::default);
+
+// Match the sync engine: Claude can leave this archived index entry behind
+// when a side session fails before it receives a transcript link.
+fn is_archived_failed_side_session(entry: &std::fs::DirEntry) -> bool {
+    let Ok(meta) = entry.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let path = entry.path();
+    let stamp = (meta.modified().ok(), meta.len());
+    if let Some(&(cached_mtime, cached_len, cached)) = SIDE_SESSION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&path)
+        && cached_mtime == stamp.0
+        && cached_len == stamp.1
+    {
+        return cached;
+    }
+    const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
+    let is_failed = (|| -> bool {
+        if meta.len() > MAX_INDEX_BYTES as u64 {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let mut raw = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_INDEX_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() > MAX_INDEX_BYTES
+        {
+            return false;
+        }
+        serde_json::from_slice::<Value>(&raw).is_ok_and(|row| {
+            row.get("cliSessionId").is_none()
+                && row["errorCategory"].as_str() == Some("side_session_no_task")
+                && row["isArchived"].as_bool() == Some(true)
+                && row["spawnedFrom"]["sideSession"].as_bool() == Some(true)
+        })
+    })();
+    let mut cache = SIDE_SESSION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32_768 {
+        cache.clear();
+    }
+    cache.insert(path, (stamp.0, stamp.1, is_failed));
+    is_failed
 }
 
 /// Running state, session counts and usage, one thread per account: on a Mac
@@ -262,10 +320,10 @@ fn launch_account(app: &AppHandle, id: &str) -> Value {
             json!({ "id": stage_id, "stage": name }),
         );
     };
-    touch(&a.id);
     if platform::is_running(&a.dir) {
         // Two instances on one profile corrupt its LevelDB stores, so this fronts
         // the one already open rather than starting a second.
+        touch(&a.id);
         platform::activate_profile(&a.dir);
         open_paired_chrome(&a);
         return json!({ "ok": true, "alreadyRunning": true });
@@ -274,17 +332,19 @@ fn launch_account(app: &AppHandle, id: &str) -> Value {
         Ok(outcome) => outcome,
         Err(message) => {
             stage("error");
+            health_tick(app, false);
             return error(&message);
         }
     };
+    touch(&a.id);
     stage("launching");
     // Snapshot the session index before handing control to Claude. This is the
     // cheap insurance against the failure mode health.rs exists to catch.
     let _ = health::backup_index(&a, &store::backup_root());
     let _ = std::fs::create_dir_all(&a.dir);
     let launched = platform::launch_claude(&a.dir, is_default(&a));
-    open_paired_chrome(&a);
     if launched.is_ok() {
+        open_paired_chrome(&a);
         stage("completed");
     } else {
         stage("error");
@@ -413,10 +473,48 @@ fn accounts_sync(app: AppHandle) -> Value {
         Ok(mut result) => {
             result["ok"] = Value::Bool(true);
             changed(&app);
+            health_tick(&app, false);
             result
         }
         Err(message) => {
             stage("error");
+            health_tick(&app, false);
+            error(message)
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn sync_recover(app: AppHandle) -> Value {
+    let Ok(_operation) = store::OPERATION_LOCK.try_lock() else {
+        return error(crate::locale::tr(
+            "另一个账号操作正在进行，请稍后重试。",
+            "Another account operation is in progress. Try again shortly.",
+        ));
+    };
+    let Some(target) = sorted(&store::accounts().unwrap_or_default())
+        .first()
+        .cloned()
+    else {
+        return error(crate::locale::tr(
+            "还没有可恢复的账号。",
+            "There are no accounts configured yet.",
+        ));
+    };
+    let stage_app = app.clone();
+    let mut stage = |name: &str| {
+        let _ = stage_app.emit("sync:stage", json!({ "stage": name }));
+    };
+    match local_sync::recover_sync_with_stage(&target.dir, &mut stage) {
+        Ok(mut result) => {
+            result["ok"] = Value::Bool(true);
+            changed(&app);
+            health_tick(&app, false);
+            result
+        }
+        Err(message) => {
+            stage("error");
+            health_tick(&app, false);
             error(message)
         }
     }
@@ -444,19 +542,23 @@ fn accounts_adopt(app: AppHandle, picked: Vec<Picked>) -> Value {
     }
     let roots = [platform::app_data(), platform::profile_root()];
     let mut seen_dirs = HashSet::new();
+    let mut seen_names = HashSet::new();
     if picked.iter().any(|p| {
-        !seen_dirs.insert(p.dir.clone())
+        let trimmed = p.name.trim();
+        trimmed.is_empty()
+            || !seen_names.insert(trimmed.to_lowercase())
+            || !seen_dirs.insert(p.dir.clone())
             || !p.dir.is_dir()
             || !roots.iter().any(|root| valid_profile_dir(root, &p.dir))
     }) {
         return error(crate::locale::tr(
-            "账号目录必须位于 Claude 目录下，并使用 Claude 或 Claude-* 名称。",
-            "Profile folders must be inside Claude's profile root and use the Claude or Claude-* name form.",
+            "账号名称需唯一且非空，目录必须位于 Claude 目录下并使用 Claude 或 Claude-* 名称。",
+            "Account names must be unique and non-empty, and profile folders must be inside Claude's profile root using Claude or Claude-*.",
         ));
     }
     let accounts: Vec<Account> = picked
         .into_iter()
-        .map(|p| store::new_account(&p.name, p.dir))
+        .map(|p| store::new_account(p.name.trim(), p.dir))
         .collect();
     match store::edit(|c| c.accounts = Some(accounts.clone())) {
         Ok(()) => {
@@ -697,8 +799,25 @@ fn accounts_remove(
             }
         });
     }
+    if delete_data {
+        purge_account_aux(&id);
+    }
     changed(&app);
     json!({ "accounts": decorated(&next) })
+}
+
+fn purge_account_aux(id: &str) {
+    let current = store::load();
+    if current.accounts().iter().any(|x| x.id == id) || current.archived.iter().any(|x| x.id == id)
+    {
+        return;
+    }
+    usage_monitor::purge(id);
+    native_usage::purge(id);
+    let backups = store::backup_root().join(id);
+    if std::fs::symlink_metadata(&backups).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(backups);
+    }
 }
 
 #[tauri::command(async)]
@@ -772,7 +891,14 @@ fn archive_restore(app: AppHandle, id: String) -> Value {
             "Another account operation is in progress. Try again shortly.",
         ));
     };
-    let Some(r) = store::load().archived.into_iter().find(|x| x.id == id) else {
+    let initial = store::load();
+    if initial.accounts().len() >= MAX_ACCOUNTS {
+        return error(crate::l10n!(
+            "最多支持 {MAX_ACCOUNTS} 个账号，请先归档或移除一个账号。",
+            "CASE supports at most {MAX_ACCOUNTS} accounts. Archive or remove one first."
+        ));
+    }
+    let Some(r) = initial.archived.into_iter().find(|x| x.id == id) else {
         return error(crate::locale::tr(
             "此归档已不在列表中。",
             "That archive is no longer listed.",
@@ -784,16 +910,26 @@ fn archive_restore(app: AppHandle, id: String) -> Value {
     };
     let renamed = (dir != r.original_dir).then(|| dir.clone());
     let (accounts, archived) = match store::edit(|c| {
-        // A fresh id: the archived one may since have been reused by a new account.
+        if c.accounts().len() >= MAX_ACCOUNTS {
+            return Err(crate::l10n!(
+                "最多支持 {MAX_ACCOUNTS} 个账号，请先归档或移除一个账号。",
+                "CASE supports at most {MAX_ACCOUNTS} accounts. Archive or remove one first."
+            ));
+        }
+        // Keep the archived id when free so existing CLI usage bindings, native
+        // cache and session-index backups stay attached to the restored account.
         let mut a = store::new_account(&free_name(&r.name, c.accounts()), dir.clone());
+        if !c.accounts().iter().any(|x| x.id == r.id) {
+            a.id = r.id.clone();
+        }
         (a.emoji, a.icon, a.hue, a.chrome) =
             (r.emoji.clone(), r.icon.clone(), r.hue, r.chrome.clone());
         c.accounts_mut().push(a);
         c.archived.retain(|x| x.id != id);
-        (c.accounts().to_vec(), c.archived.clone())
+        Ok((c.accounts().to_vec(), c.archived.clone()))
     }) {
-        Ok(value) => value,
-        Err(e) => {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) | Err(e) => {
             let rollback = std::fs::rename(&dir, &r.dir);
             return error(if let Err(r_error) = rollback {
                 crate::l10n!(
@@ -886,6 +1022,7 @@ fn archive_delete(app: AppHandle, id: String, confirm: Option<String>) -> Value 
             });
         }
     }
+    purge_account_aux(&id);
     changed(&app);
     json!({ "archived": archive::with_status(&archived) })
 }
@@ -1059,6 +1196,12 @@ fn usage_refresh(id: String, native: bool) -> Value {
         let monitor = usage_monitor::record_manual(&account, "success", None, value.clone());
         return json!({ "ok": true, "status": "success", "usage": value, "monitor": monitor, "localOnly": true });
     }
+    if store::OPERATION_LOCK.try_lock().is_err() {
+        let code = "REFRESH_IN_PROGRESS";
+        let status = usage_failure_status(code);
+        let monitor = usage_monitor::record_manual(&account, status, Some(code), None);
+        return json!({ "ok": false, "status": status, "code": code, "usage": Value::Null, "monitor": monitor });
+    }
     match native_usage::capture(&account) {
         Ok(value) => {
             let monitor =
@@ -1230,11 +1373,13 @@ fn chrome_new_profile() -> Value {
 
 #[tauri::command(async)]
 fn health_scan() -> health::Scan {
-    health::scan(
+    let mut s = health::scan(
         &store::accounts().unwrap_or_default(),
         &store::backup_root(),
         &health::Places::system(),
-    )
+    );
+    s.unfinished_sync = local_sync::unfinished_snapshots();
+    s
 }
 
 #[tauri::command(async)]
@@ -1532,6 +1677,9 @@ fn watch_interval() -> Duration {
 
 fn issue_keys(data: &health::Scan) -> HashSet<String> {
     let mut keys = HashSet::new();
+    for u in &data.unfinished_sync {
+        keys.insert(format!("sync:{}", u.id));
+    }
     for a in &data.accounts {
         // Keyed on the account, not the last failure timestamp: a continuing
         // failure must not re-notify on every tick.
@@ -1671,6 +1819,7 @@ fn main() {
             accounts_list,
             accounts_status,
             accounts_sync,
+            sync_recover,
             accounts_adopt,
             accounts_add,
             accounts_update,
@@ -1750,6 +1899,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_count_excludes_only_the_archived_failed_side_session() {
+        let profile = platform::temp_dir("case-session-count-").unwrap();
+        let partition = profile.join("claude-code-sessions/account/organization");
+        std::fs::create_dir_all(&partition).unwrap();
+        let failed = json!({
+            "errorCategory": "side_session_no_task",
+            "isArchived": true,
+            "spawnedFrom": {"sideSession": true}
+        });
+        let mut linked = failed.clone();
+        linked["cliSessionId"] = json!("11111111-2222-3333-4444-555555555555");
+        let mut active = failed.clone();
+        active["isArchived"] = json!(false);
+        for (name, session) in [
+            ("local_failed.json", failed),
+            ("local_linked.json", linked),
+            ("local_unlinked.json", json!({"isArchived": true})),
+            ("local_active.json", active),
+        ] {
+            std::fs::write(partition.join(name), serde_json::to_vec(&session).unwrap()).unwrap();
+        }
+        let count = session_count(&profile);
+        std::fs::remove_dir_all(profile).unwrap();
+        assert_eq!(count, 3);
+    }
 
     #[test]
     fn a_rejected_panel_read_is_not_an_in_progress_account_query() {

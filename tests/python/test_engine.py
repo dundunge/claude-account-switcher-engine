@@ -85,6 +85,48 @@ class EngineTests(unittest.TestCase):
     def session(self, peer, sid):
         return json.loads(self.path(peer, sid + ".json").read_text())
 
+    def put_failed_side_session(self):
+        name = CHILD + ".json"
+        row = self.put(name=name, spawnedFrom=self.child_link(), isArchived=True,
+                       errorCategory="side_session_no_task")
+        del row["cliSessionId"]
+        path = self.path(name=name)
+        path.write_bytes(s.encoded(row))
+        return path
+
+    def test_archived_failed_side_session_stays_local_and_other_sessions_sync(self):
+        self.put_session(PARENT)
+        failed = self.put_failed_side_session()
+        before = s.read_file(failed)
+
+        result = self.run_sync()
+
+        self.assertEqual(result["sessions"], 1)
+        self.assertEqual(result["skipped_unlinked_records"], 1)
+        self.assertEqual(self.session(1, PARENT), self.session(0, PARENT))
+        self.assertEqual(s.read_file(failed), before)
+        self.assertFalse(self.path(1, failed.name).exists())
+        archived = json.loads(self.path(name="archived-sessions.idx").read_bytes())
+        self.assertEqual(archived["archived"], [CHILD])
+        self.assertEqual(s.build_plan(self.c).summary()["operations"], 0)
+
+    def test_other_missing_links_and_malformed_links_still_block(self):
+        failed = self.put_failed_side_session()
+        original = json.loads(failed.read_bytes())
+        for changes in ({"errorCategory": "unknown"}, {"isArchived": False},
+                        {"spawnedFrom": None}, {"cliSessionId": None},
+                        {"cliSessionId": "invalid"}):
+            with self.subTest(changes=changes):
+                failed.write_bytes(s.encoded({**original, **changes}))
+                with self.assertRaisesRegex(s.SyncError, "^TRANSCRIPT_LINK_REQUIRED$"):
+                    s.build_plan(self.c)
+
+    def test_failed_side_session_and_linked_copy_of_same_id_still_conflict(self):
+        self.put_failed_side_session()
+        self.put_session(CHILD, peer=1)
+        with self.assertRaisesRegex(s.SyncError, "^TRANSCRIPT_LINK_REQUIRED$"):
+            s.build_plan(self.c)
+
     def test_hierarchy_siblings_and_nested_children_are_preserved_and_idempotent(self):
         self.put_session(PARENT)
         for sid, parent in [(CHILD, PARENT), (SIBLING, PARENT), (GRANDCHILD, CHILD)]:
@@ -703,6 +745,43 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
         for p in directory.iterdir():
             self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
+    def test_tombstone_deletes_archived_failed_side_session(self):
+        failed = self.put_failed_side_session()
+        os.utime(failed, ns=(T0, T0))
+        self.marker(identity=CHILD)
+        result = self.run_sync()
+        self.assertFalse(failed.exists())
+        self.assertEqual(result["skipped_unlinked_records"], 0)
+
+    def test_process_guard_excludes_chrome_native_host_and_linux_cli(self):
+        with mock.patch.object(s.sys, "platform", "darwin"):
+            with mock.patch.object(s.subprocess, "run", return_value=mock.Mock(
+                    stdout=b"/Applications/Claude.app/Contents/Helpers/chrome-native-host\n")):
+                s.assert_stopped()
+        with mock.patch.object(s.os, "name", "posix"), mock.patch.object(s.sys, "platform", "linux"):
+            with mock.patch.object(s.subprocess, "run", return_value=mock.Mock(stdout=b"claude\n")):
+                s.assert_stopped()
+            for desktop in (b"claude-desktop\n", b"Claude Helper (\n"):
+                with mock.patch.object(s.subprocess, "run", return_value=mock.Mock(stdout=desktop)):
+                    with self.assertRaisesRegex(s.SyncError, "CLAUDE_MUST_BE_FULLY_CLOSED"):
+                        s.assert_stopped()
+
+    def test_large_batch_throttles_process_guard_without_skipping_boundary_checks(self):
+        for i in range(15):
+            sid = f"{i:08x}-1111-4111-8111-111111111111"
+            cli = f"{i:08x}-2222-4222-8222-222222222222"
+            (self.projects / "project" / (cli + ".jsonl")).write_bytes(b"{}\n")
+            self.put(name=f"local_{sid}.json", sessionId=f"local_{sid}", cliSessionId=cli)
+        calls = 0
+        def guard():
+            nonlocal calls
+            calls += 1
+        result = s.apply(self.c, s.build_plan(self.c), guard=guard)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["operations"], 15)
+        self.assertGreaterEqual(calls, 6)
+        self.assertLess(calls, 15)
 
 
 if __name__ == "__main__":

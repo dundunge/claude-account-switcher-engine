@@ -194,6 +194,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub static OPERATION_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn load() -> Config {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_from(&conf()).unwrap_or_default()
 }
 
@@ -215,18 +216,32 @@ fn load_from(file: &Path) -> std::io::Result<Config> {
 }
 
 fn save_to(file: &Path, c: &Config) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(&Config {
-            version: 2,
-            ..c.clone()
-        })?,
-    )?;
-    std::fs::rename(tmp, file)
+    let tmp = file.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let data = serde_json::to_vec_pretty(&Config {
+        version: 2,
+        ..c.clone()
+    })?;
+    let result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut out = opts.open(&tmp)?;
+        out.write_all(&data)?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, file)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Read, change and write back, with nobody else doing the same in between.
@@ -250,8 +265,14 @@ pub fn accounts() -> Option<Vec<Account>> {
     if c.accounts.is_some() {
         return c.accounts;
     }
-    let legacy = read_tsv(&conf_dir().join("accounts.tsv"))?;
-    let _ = edit(|c| c.accounts = Some(legacy.clone()));
+    if conf().exists() {
+        return None;
+    }
+    let tsv = conf_dir().join("accounts.tsv");
+    let legacy = read_tsv(&tsv)?;
+    if edit(|c| c.accounts = Some(legacy.clone())).is_ok() {
+        let _ = std::fs::rename(&tsv, conf_dir().join("accounts.tsv.migrated"));
+    }
     Some(legacy)
 }
 

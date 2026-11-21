@@ -18,6 +18,7 @@ window.api = {
   list: () => invoke('accounts_list'),
   status: () => invoke('accounts_status'),
   syncSessions: () => invoke('accounts_sync'),
+  recoverSync: () => invoke('sync_recover'),
   adopt: picked => invoke('accounts_adopt', { picked }),
   add: name => invoke('accounts_add', { name }),
   update: (id, fields) => invoke('accounts_update', { id, ...fields }),

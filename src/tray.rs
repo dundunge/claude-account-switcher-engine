@@ -197,7 +197,14 @@ pub fn on_menu(app: &AppHandle, id: &str) {
             // Menu events arrive on the main thread; a launch probes and spawns.
             let app = app.clone();
             std::thread::spawn(move || {
-                crate::launch_account(&app, &id);
+                let res = crate::launch_account(&app, &id);
+                if let Some(err) = res.get("error").and_then(|v| v.as_str()) {
+                    crate::notify(
+                        &app,
+                        crate::locale::tr("账号切换未完成", "Account switch blocked"),
+                        err,
+                    );
+                }
                 refresh(&app);
             });
         }

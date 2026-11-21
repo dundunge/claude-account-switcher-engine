@@ -54,7 +54,8 @@ function render () {
 
 function issues () {
   if (!T.health) return 0
-  return T.health.accounts.reduce((n, a) => n + a.orphans.length + (a.failures && !a.failures.resolved ? 1 : 0), 0)
+  const unfinished = (T.health.unfinishedSync || []).length
+  return unfinished + T.health.accounts.reduce((n, a) => n + a.orphans.length + (a.failures && !a.failures.resolved ? 1 : 0), 0)
 }
 
 function renderNav () {
@@ -382,7 +383,7 @@ function archivedItem (r) {
         h('div', { class: 'label' }, r.name),
         h('div', { class: 'help' }, [r.exists ? fmtBytes(r.bytes) : tr("目录已不存在", "the folder is no longer there"), r.archivedAt ? tf("{0}归档", "archived {0}", fmtAgo(r.archivedAt)) : ''].filter(Boolean).join(' · ')),
         h('div', { class: 'path', title: r.dir }, r.dir)),
-      h('button', { type: 'button', class: 'btn', disabled: !r.exists, onclick: restore }, tr("恢复", "Restore")),
+      h('button', { type: 'button', class: 'btn', disabled: !r.exists || (T.accounts || []).length >= 8, title: (T.accounts || []).length >= 8 ? tr('最多支持 8 个账号，请先归档或移除一个账号', 'Up to 8 accounts supported; archive or remove one first') : null, onclick: restore }, tr("恢复", "Restore")),
       h('button', { type: 'button', class: 'btn text-danger', onclick: () => { confirmBox.hidden = !confirmBox.hidden; if (!confirmBox.hidden) confirmInput.focus() } }, tr("删除…", "Delete…"))),
     confirmBox)
 }

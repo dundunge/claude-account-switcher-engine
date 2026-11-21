@@ -11,10 +11,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -160,9 +162,23 @@ def lock_fd(fd):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def safe_open(path, flags):
+def _check_leaf(path):
+    path = absolute(str(path))
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return path
+    if stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0) & 0x400:
+        raise SyncError("SYMLINK_REFUSED")
+    return path
+
+
+def safe_open(path, flags, parent_checked=False):
     """Refuse links at the final open as well as in every parent."""
-    safe_chain(path)
+    if parent_checked:
+        path = _check_leaf(path)
+    else:
+        safe_chain(path)
     if os.name != 'nt':
         return os.open(str(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     import msvcrt
@@ -201,10 +217,13 @@ class File:
     mode: int
 
 
-def read_file(path):
-    safe_chain(path)
+def read_file(path, parent_checked=False):
+    if parent_checked:
+        path = _check_leaf(path)
+    else:
+        safe_chain(path)
     try:
-        fd = safe_open(path, os.O_RDONLY)
+        fd = safe_open(path, os.O_RDONLY, parent_checked=True)
     except FileNotFoundError:
         return None
     except OSError:
@@ -348,7 +367,7 @@ def scan(c):
                 raise SyncError("UNSUPPORTED_INDEX_FILENAME")
             if not managed(p.name):
                 continue  # No tasks, permissions, payload directories or credentials.
-            f = read_file(p)
+            f = read_file(p, parent_checked=True)
             if f is None:
                 raise SyncError("CONCURRENT_CHANGE")
             result[peer + "/" + p.name] = f
@@ -375,14 +394,13 @@ def transcript_index(c):
     safe_chain(c.projects_root)
     result = {}
     for directory in c.projects_root.iterdir():
-        if directory.is_symlink():
-            raise SyncError("SYMLINK_REFUSED")
+        _check_leaf(directory)
         if not directory.is_dir():
             continue
         for p in directory.iterdir():
             if p.suffix != ".jsonl" or not re.fullmatch(UUID, p.stem):
                 continue
-            safe_chain(p)
+            _check_leaf(p)
             try:
                 s = p.lstat()
             except FileNotFoundError:
@@ -403,7 +421,13 @@ def record(c, name, f):
         raise SyncError("SESSION_ID_MISMATCH")
     sid = d.get("cliSessionId")
     if not isinstance(sid, str) or not re.fullmatch(UUID, sid):
-        raise SyncError("TRANSCRIPT_LINK_REQUIRED")
+        spawned = d.get("spawnedFrom")
+        # Claude can archive a failed side session before assigning a transcript.
+        if not ("cliSessionId" not in d
+                and d.get("errorCategory") == "side_session_no_task"
+                and d.get("isArchived") is True
+                and isinstance(spawned, dict) and spawned.get("sideSession") is True):
+            raise SyncError("TRANSCRIPT_LINK_REQUIRED")
     if not isinstance(d.get("cwd"), str) or not Path(d["cwd"]).is_absolute():
         raise SyncError("INVALID_SESSION_FOLDER")
     if "isArchived" in d and not isinstance(d["isArchived"], bool):
@@ -498,13 +522,25 @@ def with_hierarchy(target, chosen):
     return result
 
 
-def hierarchy_graph(c, output):
+def _rows_by_peer(output):
+    grouped = {}
+    for rel, f in output.items():
+        slash = rel.rfind("/")
+        if slash <= 0:
+            continue
+        peer, name = rel[:slash], rel[slash + 1:]
+        if LOCAL.fullmatch(name):
+            row = parse(f.data)
+            grouped.setdefault(peer, {})[row["sessionId"]] = row
+    return grouped
+
+
+def hierarchy_graph(c, output, grouped=None):
     """Validate each complete output forest without inventing missing parents."""
     links, orphans = set(), set()
+    by_peer = grouped if grouped is not None else _rows_by_peer(output)
     for peer in c.peers:
-        rows = {parse(f.data)["sessionId"]: parse(f.data)
-                for rel, f in output.items()
-                if Path(rel).parent.as_posix() == peer and LOCAL.fullmatch(Path(rel).name)}
+        rows = by_peer.get(peer, {})
         parents, children = {}, {}
         for sid, row in rows.items():
             h = hierarchy(row) or {}
@@ -553,6 +589,7 @@ class Plan:
     hierarchy_links: int = 0
     hierarchy_repairs: int = 0
     hierarchy_orphans: int = 0
+    skipped_unlinked_records: int = 0
 
     def summary(self):
         counts = {"add": 0, "update": 0, "remove": 0, "tombstone": 0, "archive": 0}
@@ -561,7 +598,8 @@ class Plan:
         return {"sessions": self.sessions, "operations": len(self.operations), **counts,
                 "hierarchy_links": self.hierarchy_links,
                 "hierarchy_repairs": self.hierarchy_repairs,
-                "hierarchy_orphans": self.hierarchy_orphans}
+                "hierarchy_orphans": self.hierarchy_orphans,
+                "skipped_unlinked_records": self.skipped_unlinked_records}
 
 
 def build_plan(c, seed=None):
@@ -595,7 +633,23 @@ def build_plan(c, seed=None):
     output = dict(inputs)
     stale_markers = set()
     hierarchy_repairs = 0
+    sessions = skipped_unlinked_records = 0
     for name, versions in records.items():
+        unlinked = sum("cliSessionId" not in d for _, _, d in versions)
+        if unlinked:
+            if unlinked != len(versions):
+                raise SyncError("TRANSCRIPT_LINK_REQUIRED")
+            newest = max(v[1].mtime for v in versions)
+            sample = versions[0][2]
+            identities = {sample["sessionId"], sample["sessionId"][6:]}
+            markers = [(n, value) for n, value in tombstones.items() if DELETED.fullmatch(n).group(1) in identities]
+            if any(value[0] * 1_000_000 >= newest for _, value in markers):
+                for peer in c.peers:
+                    output.pop(peer + "/" + name, None)
+            else:
+                skipped_unlinked_records += unlinked
+            continue
+        sessions += 1
         # mtime is preserved on copy. Equal clocks with different portable values are a conflict.
         newest = max(v[1].mtime for v in versions)
         candidates = [v for v in versions if v[1].mtime == newest]
@@ -639,20 +693,17 @@ def build_plan(c, seed=None):
                 output[relative] = File(f.data, f.mtime, NEW_FILE_MODE)
 
     # Update the archive hint together with record changes; the same manifest covers both.
+    grouped = _rows_by_peer(output)
+    newest_output_mtime = max((f.mtime for f in output.values()), default=time.time_ns())
     for peer in c.peers:
-        archived = []
-        for relative, f in output.items():
-            if Path(relative).parent.as_posix() == peer and LOCAL.fullmatch(Path(relative).name):
-                d = parse(f.data)
-                if d.get("isArchived", False):
-                    archived.append(d["sessionId"])
+        archived = [sid for sid, d in grouped.get(peer, {}).items() if d.get("isArchived", False)]
         rel = peer + "/archived-sessions.idx"
         if archived or rel in inputs:
             data = encoded({"v": 1, "archived": sorted(archived)})
             if rel not in inputs or parse(inputs[rel].data) != parse(data):
-                output[rel] = File(data, max((f.mtime for f in output.values()), default=time.time_ns()), NEW_FILE_MODE)
+                output[rel] = File(data, newest_output_mtime, NEW_FILE_MODE)
 
-    hierarchy_links, hierarchy_orphans = hierarchy_graph(c, output)
+    hierarchy_links, hierarchy_orphans = hierarchy_graph(c, output, grouped)
     ops = []
     for rel in sorted(set(actual) | set(output)):
         # A repair seed participates in reconciliation as virtual input, but it
@@ -664,7 +715,8 @@ def build_plan(c, seed=None):
         kind = "remove" if after is None else "tombstone" if DELETED.fullmatch(name) else "archive" if name == "archived-sessions.idx" else "add" if before is None else "update"
         ops.append(Op(rel, before, after, kind))
     check_inputs(c, actual)
-    return Plan(actual, ops, len(records), hierarchy_links, hierarchy_repairs, hierarchy_orphans)
+    return Plan(actual, ops, sessions, hierarchy_links, hierarchy_repairs, hierarchy_orphans,
+                skipped_unlinked_records)
 
 
 def assert_stopped():
@@ -675,7 +727,7 @@ def assert_stopped():
                 'Get-Process -ErrorAction Stop | ForEach-Object { $_.ProcessName }'],
                 capture_output=True, check=True, timeout=8, creationflags=0x08000000)
         elif sys.platform in ('darwin', 'linux'):
-            p = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, check=True, timeout=5)
+            p = subprocess.run(["/bin/ps", "-xo", "comm="], capture_output=True, check=True, timeout=5)
         else:
             raise SyncError('PLATFORM_UNSUPPORTED')
     except (OSError, subprocess.SubprocessError):
@@ -687,7 +739,14 @@ def assert_stopped():
         if sys.platform == 'darwin' and command.strip().endswith("/Claude.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt"):
             continue
         name = Path(command.strip()).name
-        desktop = ("claude.app/contents/" in command.lower() or re.fullmatch(r"Claude(?: Helper(?: \([^)]*\))?)?", name)) if sys.platform == 'darwin' else re.fullmatch(r"claude(?:-desktop|[- ]helper(?: \([^)]*\))?)?(?:\.exe)?", name, re.I)
+        if sys.platform == 'darwin' and command.strip().endswith("/Claude.app/Contents/Helpers/chrome-native-host"):
+            continue
+        if sys.platform == 'darwin':
+            desktop = "claude.app/contents/" in command.lower() or re.fullmatch(r"Claude(?: Helper(?: \([^)]*\))?)?", name)
+        elif os.name == 'nt':
+            desktop = re.fullmatch(r"claude(?:-desktop|[- ]helper(?: \([^)]*\))?)?(?:\.exe)?", name, re.I)
+        else:
+            desktop = re.fullmatch(r"claude(?:-desktop|[- ]helper(?: \([^)]*\)?)?)", name, re.I)
         if desktop:
             raise SyncError("CLAUDE_MUST_BE_FULLY_CLOSED")
 
@@ -705,9 +764,7 @@ def fsync_dir(path):
         os.close(fd)
 
 
-def atomic_write(path, f, creating=False):
-    safe_chain(path)
-    safe_chain(path.parent)
+def _write_temp(path, f):
     fd, temp = tempfile.mkstemp(prefix=".session-sync-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as out:
@@ -715,9 +772,30 @@ def atomic_write(path, f, creating=False):
                 os.fchmod(out.fileno(), f.mode & 0o777)
             out.write(f.data)
             out.flush()
-            os.fsync(out.fileno())
             os.utime(temp if os.name == 'nt' else out.fileno(), ns=(f.mtime, f.mtime))
             os.fsync(out.fileno())
+        return temp
+    except BaseException:
+        if os.path.exists(temp):
+            os.unlink(temp)
+        raise
+
+
+def _stage_blob(path, f):
+    safe_chain(path)
+    temp = _write_temp(path, f)
+    try:
+        _rename_noreplace(temp, str(path))
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def atomic_write(path, f, creating=False):
+    safe_chain(path)
+    safe_chain(path.parent)
+    temp = _write_temp(path, f)
+    try:
         if creating:
             # Atomic create without replacing a file created by somebody else.
             # In particular, do not use link+unlink here: a crash in that
@@ -792,6 +870,20 @@ def unfinished(c):
     return ids
 
 
+@contextlib.contextmanager
+def _sigterm_guard():
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    def _on_sigterm(_signum, _frame):
+        raise SyncError("SYNC_INTERRUPTED")
+    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def apply(c, plan, guard=assert_stopped):
     with lock(c):
         if unfinished(c):
@@ -808,33 +900,39 @@ def apply(c, plan, guard=assert_stopped):
             entry = {"path": op.relative, "before": digest(op.before.data) if op.before else None, "after": digest(op.after.data) if op.after else None}
             if op.before:
                 blob = "before-" + str(i) + ".bin"
-                atomic_write(directory / blob, File(op.before.data, op.before.mtime, NEW_FILE_MODE), creating=True)
+                _stage_blob(directory / blob, File(op.before.data, op.before.mtime, NEW_FILE_MODE))
                 entry.update(blob=blob, mtime=op.before.mtime, mode=op.before.mode)
             manifest["operations"].append(entry)
         manifest_path = directory / "manifest.json"
         state_write(manifest_path, manifest)
         current = dict(plan.inputs)
+        total_ops = len(plan.operations)
         try:
-            guard()
-            check_inputs(c, current)
-            manifest["state"] = "applying"
-            state_write(manifest_path, manifest)
-            for op in plan.operations:
+            with _sigterm_guard():
                 guard()
-                path = c.path(op.relative)
-                if not same(read_file(path), op.before):
-                    raise SyncError("CONCURRENT_CHANGE")
-                if op.after is None:
-                    path.unlink()
-                    fsync_dir(path.parent)
-                    current.pop(op.relative, None)
-                else:
-                    atomic_write(path, op.after, creating=op.before is None)
-                    current[op.relative] = op.after
-            guard()
-            check_inputs(c, current)
-            manifest["state"] = "completed"
-            state_write(manifest_path, manifest)
+                last_guard = time.monotonic()
+                check_inputs(c, current)
+                manifest["state"] = "applying"
+                state_write(manifest_path, manifest)
+                for idx, op in enumerate(plan.operations):
+                    now = time.monotonic()
+                    if total_ops <= 8 or idx < 4 or now - last_guard >= 0.5:
+                        guard()
+                        last_guard = time.monotonic()
+                    path = c.path(op.relative)
+                    if not same(read_file(path, parent_checked=True), op.before):
+                        raise SyncError("CONCURRENT_CHANGE")
+                    if op.after is None:
+                        path.unlink()
+                        fsync_dir(path.parent)
+                        current.pop(op.relative, None)
+                    else:
+                        atomic_write(path, op.after, creating=op.before is None)
+                        current[op.relative] = op.after
+                guard()
+                check_inputs(c, current)
+                manifest["state"] = "completed"
+                state_write(manifest_path, manifest)
         except Exception as error:
             manifest["state"] = "interrupted"
             try:
@@ -947,24 +1045,30 @@ def restore(c, sid, guard=assert_stopped):
         current = dict(plan.inputs)
         manifest["state"] = "restoring"
         state_write(path, manifest)
+        total_ops = len(plan.operations)
         try:
-            for op in plan.operations:
+            with _sigterm_guard():
+                last_guard = time.monotonic()
+                for idx, op in enumerate(plan.operations):
+                    now = time.monotonic()
+                    if total_ops <= 8 or idx < 4 or now - last_guard >= 0.5:
+                        guard()
+                        last_guard = time.monotonic()
+                    target = c.path(op.relative)
+                    if read_file(target, parent_checked=True) != op.before:
+                        raise SyncError("CONCURRENT_CHANGE", sid)
+                    if op.after is None:
+                        target.unlink()
+                        fsync_dir(target.parent)
+                        current.pop(op.relative, None)
+                    else:
+                        atomic_write(target, op.after, creating=op.before is None)
+                        current[op.relative] = op.after
                 guard()
-                target = c.path(op.relative)
-                if read_file(target) != op.before:
-                    raise SyncError("CONCURRENT_CHANGE", sid)
-                if op.after is None:
-                    target.unlink()
-                    fsync_dir(target.parent)
-                    current.pop(op.relative, None)
-                else:
-                    atomic_write(target, op.after, creating=op.before is None)
-                    current[op.relative] = op.after
-            guard()
-            check_inputs(c, current)
-            manifest["state"] = "rolled_back"
-            state_write(path, manifest)
-            return {"status": "rolled_back", "snapshot": sid, **plan.summary()}
+                check_inputs(c, current)
+                manifest["state"] = "rolled_back"
+                state_write(path, manifest)
+                return {"status": "rolled_back", "snapshot": sid, **plan.summary()}
         except Exception as error:
             manifest["state"] = "restore_interrupted"
             try:

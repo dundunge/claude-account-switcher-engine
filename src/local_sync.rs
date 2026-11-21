@@ -1,4 +1,5 @@
 //! Local installation hook; all account data stays in official Claude profiles.
+use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,9 +7,38 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+const BRIDGE_TIMEOUT: Duration = Duration::from_secs(180);
+
 #[derive(Default)]
 pub struct Outcome {
     pub bootstrap: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnfinishedSnapshot {
+    pub id: String,
+    pub state: String,
+    pub operations: usize,
+}
+
+fn terminate_bridge_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+            let grace = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < grace {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn read_stdout(child: &mut std::process::Child) -> Result<Vec<u8>, String> {
@@ -100,6 +130,78 @@ fn config_path() -> Result<PathBuf, String> {
     Ok(crate::platform::app_data().join("ClaudeSessionSync/CASE/hook.json"))
 }
 
+pub fn unfinished_snapshots() -> Vec<UnfinishedSnapshot> {
+    let Ok(config) = config_path() else {
+        return vec![];
+    };
+    if checked_file(&config).is_err() {
+        return vec![];
+    }
+    let Ok(bytes) = std::fs::read(&config) else {
+        return vec![];
+    };
+    let Ok(hook) = serde_json::from_slice::<Value>(&bytes) else {
+        return vec![];
+    };
+    if hook.get("hook_enabled") != Some(&Value::Bool(true)) {
+        return vec![];
+    }
+    let state_dir = hook
+        .get("state_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| {
+            let src = PathBuf::from(hook.get("source_config_path")?.as_str()?);
+            checked_file(&src).ok()?;
+            let raw = std::fs::read(src).ok()?;
+            let parsed: Value = serde_json::from_slice(&raw).ok()?;
+            Some(PathBuf::from(parsed.get("state_dir")?.as_str()?))
+        })
+        .unwrap_or_else(|| crate::platform::app_data().join("ClaudeSessionSync/state"));
+    let snapshots = state_dir.join("snapshots");
+    let Ok(entries) = std::fs::read_dir(&snapshots) else {
+        return vec![];
+    };
+    let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    names.sort();
+    let mut out = Vec::new();
+    for dir in names {
+        if std::fs::symlink_metadata(&dir)
+            .map(|m| crate::platform::runtime::is_redirected(&m) || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let manifest_path = dir.join("manifest.json");
+        let Ok(raw) = std::fs::read(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        let state = manifest
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if matches!(state, "completed" | "rolled_back") {
+            continue;
+        }
+        let operations = manifest
+            .get("operations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let Some(id) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        out.push(UnfinishedSnapshot {
+            id,
+            state: state.to_owned(),
+            operations,
+        });
+    }
+    out
+}
+
 /// As `before_launch`, with progress callbacks for the launcher UI.  The
 /// callback runs on the sync polling thread and never touches Claude itself.
 pub fn before_launch_with_stage<F: FnMut(&str)>(
@@ -121,11 +223,28 @@ pub fn sync_now_with_stage<F: FnMut(&str)>(
     mut on_stage: F,
 ) -> Result<Value, String> {
     let config = config_path()?;
-    match run_bridge_with_config_stage(target, &config, &mut on_stage)? {
+    match run_bridge_with_config_stage(target, &config, &["--sync-only"], &mut on_stage)? {
         Some(result) => Ok(result),
         None => Err(crate::locale::tr(
             "同步配置未启用，无法主动同步会话。",
             "Sync is not enabled, so sessions cannot be synced manually.",
+        )
+        .into()),
+    }
+}
+
+/// Roll back unfinished sync snapshots after verifying no conflicting edits
+/// exist, then reconcile all configured partitions cleanly.
+pub fn recover_sync_with_stage<F: FnMut(&str)>(
+    target: &Path,
+    mut on_stage: F,
+) -> Result<Value, String> {
+    let config = config_path()?;
+    match run_bridge_with_config_stage(target, &config, &["--recover"], &mut on_stage)? {
+        Some(result) => Ok(result),
+        None => Err(crate::locale::tr(
+            "同步配置未启用，无法恢复同步快照。",
+            "Sync is not enabled, so sync snapshots cannot be recovered.",
         )
         .into()),
     }
@@ -237,12 +356,11 @@ pub fn rebuild_session(
                 };
                 return Err(format!("{detail}\n{code}"));
             }
-            Ok(None) if started.elapsed() < Duration::from_secs(75) => {
+            Ok(None) if started.elapsed() < BRIDGE_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(100));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_bridge_child(&mut child);
                 return Err(crate::locale::tr(
                     "同步超时，未恢复会话；请检查同步状态。",
                     "Sync timed out. The session was not repaired; review the sync state.",
@@ -263,7 +381,7 @@ fn before_launch_with_config_stage<F: FnMut(&str)>(
     config: &Path,
     on_stage: &mut F,
 ) -> Result<Outcome, String> {
-    let Some(result) = run_bridge_with_config_stage(target, config, on_stage)? else {
+    let Some(result) = run_bridge_with_config_stage(target, config, &[], on_stage)? else {
         return Ok(Outcome::default());
     };
     let bootstrap = result
@@ -285,6 +403,7 @@ fn before_launch_with_config_stage<F: FnMut(&str)>(
 fn run_bridge_with_config_stage<F: FnMut(&str)>(
     target: &Path,
     config: &Path,
+    extra_args: &[&str],
     on_stage: &mut F,
 ) -> Result<Option<Value>, String> {
     checked_file(config)?;
@@ -329,6 +448,7 @@ fn run_bridge_with_config_stage<F: FnMut(&str)>(
         .arg(config)
         .arg("--target")
         .arg(target)
+        .args(extra_args)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("CASE_PROGRESS", "1")
         .stdin(Stdio::null())
@@ -383,8 +503,12 @@ fn run_bridge_with_config_stage<F: FnMut(&str)>(
                         "Could not request a normal Claude quit. Quit it manually and try again.",
                     ),
                     "RECOVERY_REQUIRED" => crate::locale::tr(
-                        "存在未完成的同步，需要先按快照恢复。",
-                        "An unfinished sync requires recovery from its snapshot first.",
+                        "存在未完成的同步，请在“会话状态”中按快照恢复。",
+                        "An unfinished sync requires recovery in Session health first.",
+                    ),
+                    "RESTORE_CONFLICT" => crate::locale::tr(
+                        "快照恢复检测到后续新增改动，已拒绝覆盖；请先核查快照状态。",
+                        "Snapshot recovery detected newer user edits and refused to overwrite them.",
                     ),
                     "MULTIPLE_PROFILE_PARTITIONS" => crate::locale::tr(
                         "一个登录目录内发现多个账号或组织，需要先明确同步范围。",
@@ -395,8 +519,8 @@ fn run_bridge_with_config_stage<F: FnMut(&str)>(
                         "The profile has just been initialized. Try opening it again.",
                     ),
                     _ => crate::locale::tr(
-                        "本地会话同步未通过，目标账号没有打开。请检查同步记录。",
-                        "Local session sync failed. The target account was not opened. Review the sync log.",
+                        "本地会话同步未通过，目标账号没有打开。请检查同步状态。",
+                        "Local session sync failed. The target account was not opened. Review session health.",
                     ),
                 };
                 let safe_code = if code
@@ -408,15 +532,24 @@ fn run_bridge_with_config_stage<F: FnMut(&str)>(
                 } else {
                     "SYNC_FAILED"
                 };
-                return Err(format!("{detail}\n{safe_code}"));
+                let snapshot_suffix = result
+                    .get("snapshot")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 40
+                            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    })
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                return Err(format!("{detail}\n{safe_code}{snapshot_suffix}"));
             }
-            Ok(None) if start.elapsed() < Duration::from_secs(75) => {
+            Ok(None) if start.elapsed() < BRIDGE_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(100))
             }
             _ => {
-                let _ = child.kill(); // Only our hook child; never a Claude process.
-                let _ = child.wait();
-                return Err(crate::locale::tr("同步超时，已停止打开账号；请检查是否需要按快照恢复。", "Sync timed out. Account launch stopped. Check whether snapshot recovery is required.").into());
+                terminate_bridge_child(&mut child); // Only our hook child; never a Claude process.
+                return Err(crate::locale::tr("同步超时，已停止打开账号；请在“会话状态”中检查是否需要按快照恢复。", "Sync timed out. Account launch stopped. Check Session health for snapshot recovery.").into());
             }
         }
     }

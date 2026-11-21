@@ -200,5 +200,62 @@ class CaseBridgeTests(unittest.TestCase):
             bridge.graceful_close(s)
         proc.assert_not_called()
 
+    def test_recover_rolls_back_interrupted_snapshot_and_completes_sync(self):
+        self.put()
+        dest0 = self.init_profile(0)
+        dest1 = self.init_profile(1, base.B, base.OB)
+        real_write = s.atomic_write
+        writes = 0
+        def fail_mid_apply(path, f, creating=False):
+            nonlocal writes
+            if dest1 in path.parents:
+                writes += 1
+                if writes == 1:
+                    raise OSError('simulated interruption')
+            return real_write(path, f, creating)
+        with mock.patch.object(s, 'atomic_write', side_effect=fail_mid_apply):
+            with self.assertRaisesRegex(s.SyncError, 'WRITE_INTERRUPTED'):
+                self.apply_offline()
+        with self.assertRaisesRegex(bridge.BridgeError, 'RECOVERY_REQUIRED'):
+            self.apply_offline()
+        preview = bridge.run_recover(self.hook, self.target, s, dry_run=True)
+        self.assertEqual(preview['status'], 'recover_preview')
+        self.assertEqual(len(preview['rolled_back']), 1)
+        real_apply = s.apply
+        real_restore = s.restore
+        with mock.patch.object(bridge, 'graceful_close'), \
+                mock.patch.object(s, 'restore', side_effect=lambda c, sid: real_restore(c, sid, guard=lambda: None)), \
+                mock.patch.object(s, 'apply', side_effect=lambda c, p: real_apply(c, p, guard=lambda: None)):
+            recovered = bridge.run_recover(self.hook, self.target, s)
+        self.assertEqual(recovered['status'], 'completed')
+        self.assertTrue(recovered['recovered'])
+        self.assertTrue((dest0 / base.NAME).is_file())
+        self.assertTrue((dest1 / base.NAME).is_file())
+        self.assertEqual(s.unfinished(s.Config(None, self.projects, self.state, ())), [])
+
+    def test_sync_only_with_single_partition_does_not_close_claude(self):
+        standalone = {
+            'schema_version': 1, 'hook_enabled': True,
+            'engine_path': str(base.ENGINE),
+            'engine_sha256': hashlib.sha256(base.ENGINE.read_bytes()).hexdigest(),
+            'case_accounts_path': str(self.accounts_file),
+            'profiles_parents': [str(self.parent)],
+            'projects_root': str(self.projects),
+            'state_dir': str(self.state),
+        }
+        self.init_profile(0)
+        with mock.patch.object(bridge, 'graceful_close') as close:
+            res = bridge.run(standalone, self.target, s, sync_only=True)
+        close.assert_not_called()
+        self.assertEqual(res['status'], 'unchanged')
+        self.assertEqual(res['operations'], 0)
+
+    def test_missing_unused_profile_folder_does_not_block_other_accounts(self):
+        self.put()
+        self.init_profile(0)
+        Path(self.accounts[1]['dir']).rmdir()
+        res = self.apply_offline()
+        self.assertEqual(res['status'], 'completed')
+
 
 if __name__ == '__main__': unittest.main()
