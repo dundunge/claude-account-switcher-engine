@@ -110,6 +110,11 @@ pub struct Settings {
     pub last_update_check: i64,
     #[serde(deserialize_with = "read_usage_schedule")]
     pub usage_schedule: crate::usage_schedule::Config,
+    /// Claude's silent update relaunches on the default profile, signed out.
+    /// On by default: CASE closes that window and reopens the account that
+    /// updated. See update_relaunch.rs.
+    #[serde(deserialize_with = "on_unless_false")]
+    pub restore_after_claude_update: bool,
 }
 
 impl Default for Settings {
@@ -124,6 +129,7 @@ impl Default for Settings {
             auto_update_check: true,
             last_update_check: 0,
             usage_schedule: crate::usage_schedule::Config::default(),
+            restore_after_claude_update: true,
         }
     }
 }
@@ -166,6 +172,12 @@ fn read_usage_schedule<'de, D: Deserializer<'de>>(
 ) -> Result<crate::usage_schedule::Config, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+// An on-by-default switch reads as on unless it is literally `false`: a
+// hand-edited `"yes"` or `null` keeps the default rather than costing the file.
+fn on_unless_false<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(true))
 }
 
 // --------------------------------------------------------------------- io ---
@@ -472,6 +484,38 @@ mod tests {
             assert_eq!(config.accounts()[0].id, "a");
             assert!(!file.with_extension("json.unreadable").exists());
         }
+    }
+
+    #[test]
+    fn update_relaunch_restore_defaults_on_whatever_shape_the_file_has() {
+        let dir = scratch();
+        let file = dir.join("accounts.json");
+        for settings in [
+            "{}",
+            r#"{"restoreAfterClaudeUpdate":"no"}"#,
+            r#"{"restoreAfterClaudeUpdate":null}"#,
+            r#"{"restoreAfterClaudeUpdate":0}"#,
+            r#"{"restoreAfterClaudeUpdate":{"on":false}}"#,
+        ] {
+            std::fs::write(&file, format!(r#"{{"accounts":[{{"id":"a","name":"Work","dir":"/synthetic"}}],"settings":{settings}}}"#)).unwrap();
+            let config = load_from(&file).unwrap();
+            assert!(config.settings.restore_after_claude_update, "{settings}");
+            assert_eq!(config.accounts()[0].id, "a");
+            assert!(!file.with_extension("json.unreadable").exists());
+        }
+        assert!(Settings::default().restore_after_claude_update);
+
+        std::fs::write(&file, r#"{"settings":{"restoreAfterClaudeUpdate":false}}"#).unwrap();
+        let mut config = load_from(&file).unwrap();
+        assert!(!config.settings.restore_after_claude_update);
+        config.settings.restore_after_claude_update = false;
+        save_to(&file, &config).unwrap();
+        assert!(
+            !load_from(&file)
+                .unwrap()
+                .settings
+                .restore_after_claude_update
+        );
     }
 
     #[test]

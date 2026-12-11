@@ -19,6 +19,7 @@ mod platform;
 mod store;
 mod tray;
 mod update;
+mod update_relaunch;
 mod usage;
 mod usage_monitor;
 mod usage_schedule;
@@ -28,6 +29,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store::Account;
@@ -1106,7 +1108,8 @@ fn app_claude_installed() -> Value {
 
 #[tauri::command(async)]
 fn settings_get() -> Value {
-    let mut v = serde_json::to_value(store::settings()).unwrap_or_default();
+    let s = store::settings();
+    let mut v = serde_json::to_value(&s).unwrap_or_default();
     v["version"] = update::VERSION.into();
     v["syncEdition"] = "CASE_LOCAL_SYNC_EDITION_V1".into();
     v["openAtLogin"] = platform::open_at_login().into();
@@ -1114,6 +1117,7 @@ fn settings_get() -> Value {
     v["dataDir"] = json!(store::conf_dir());
     v["backupsDir"] = json!(store::backup_root());
     v["usageSchedule"] = json!(usage_schedule::snapshot());
+    v["restoreAfterClaudeUpdate"] = s.restore_after_claude_update.into();
     v
 }
 
@@ -1300,6 +1304,47 @@ fn settings_set_auto_update(enabled: bool) -> Value {
         return error(e);
     }
     json!({ "autoUpdateCheck": enabled })
+}
+
+/// Whether request `seq` is no older than the newest one applied, recording
+/// it if so. Unnumbered requests always apply. Called with the operation lock
+/// held, so the load and the store cannot interleave with another caller's.
+fn take_request(applied: &AtomicU64, seq: Option<u64>) -> bool {
+    let Some(seq) = seq else {
+        return true;
+    };
+    if seq < applied.load(Ordering::SeqCst) {
+        return false;
+    }
+    applied.store(seq, Ordering::SeqCst);
+    true
+}
+
+#[tauri::command(async)]
+fn settings_set_update_relaunch_restore(enabled: bool, seq: Option<u64>) -> Value {
+    // The highest request number applied so far. Requests can arrive out of
+    // the order they were made; an older one is answered with what is saved
+    // and changes nothing — not even the in-memory flag.
+    static APPLIED: AtomicU64 = AtomicU64::new(0);
+    // Both directions take the operation lock, so saves land in one order and
+    // a pass under way finishes (it rechecks the flag between its steps)
+    // before this returns. Lock order as everywhere else: OPERATION_LOCK
+    // first, the store's own inside store::edit.
+    let _operation = store::OPERATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !take_request(&APPLIED, seq) {
+        return json!({ "restoreAfterClaudeUpdate": store::settings().restore_after_claude_update });
+    }
+    let saved = store::edit(|c| c.settings.restore_after_claude_update = enabled);
+    update_relaunch::set_live_enabled(match saved {
+        Ok(()) => enabled,
+        Err(_) => store::settings().restore_after_claude_update,
+    });
+    if let Err(e) = saved {
+        return error(e);
+    }
+    json!({ "restoreAfterClaudeUpdate": enabled })
 }
 
 // Both platforms answer both: pinning to the Dock and adding a Start menu entry
@@ -1765,6 +1810,7 @@ fn health_tick(app: &AppHandle, first: bool) {
 }
 
 fn start_watching(app: AppHandle) {
+    update_relaunch::start(app.clone());
     let app2 = app.clone();
     std::thread::spawn(move || {
         health_tick(&app, true);
@@ -1849,6 +1895,7 @@ fn main() {
             settings_set_sorting,
             settings_set_login_item,
             settings_set_auto_update,
+            settings_set_update_relaunch_restore,
             shortcut_status,
             shortcut_create,
             chrome_list,
@@ -1899,6 +1946,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_relaunch_setting_request_is_not_applied_over_a_newer_one() {
+        let applied = AtomicU64::new(0);
+        assert!(take_request(&applied, Some(1_800_000_000_002)));
+        assert!(
+            !take_request(&applied, Some(1_800_000_000_001)),
+            "arrived late"
+        );
+        assert!(take_request(&applied, Some(1_800_000_000_002)), "a repeat");
+        assert!(take_request(&applied, Some(1_800_000_000_003)));
+        assert!(take_request(&applied, None), "unnumbered");
+        assert_eq!(applied.load(Ordering::SeqCst), 1_800_000_000_003);
+    }
 
     #[test]
     fn account_count_excludes_only_the_archived_failed_side_session() {

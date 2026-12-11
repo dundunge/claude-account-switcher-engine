@@ -48,6 +48,7 @@ window.api = {
   setSorting: sortByRecent => invoke('settings_set_sorting', { sortByRecent }),
   setLoginItem: enabled => invoke('settings_set_login_item', { enabled }),
   setAutoUpdate: enabled => invoke('settings_set_auto_update', { enabled }),
+  setUpdateRelaunchRestore: (enabled, seq) => invoke('settings_set_update_relaunch_restore', { enabled, seq }),
   shortcutStatus: () => invoke('shortcut_status'),
   shortcutCreate: () => invoke('shortcut_create'),
   chromeList: accountId => invoke('chrome_list', { accountId }),

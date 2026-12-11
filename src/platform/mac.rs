@@ -43,6 +43,16 @@ pub fn claude_hint() -> String {
 /// front the first, and `--env` is the only way to hand a launched .app an
 /// environment — macOS gives a GUI app the login session's, not this process's.
 pub fn launch_claude(dir: &Path, is_default: bool) -> Result<(), Option<String>> {
+    launch_claude_with_timeout(dir, is_default, secs(15))
+}
+
+/// As `launch_claude`, for a caller that cannot wait as long: `open` returns
+/// in well under a second once LaunchServices has the request.
+pub(crate) fn launch_claude_with_timeout(
+    dir: &Path,
+    is_default: bool,
+    timeout: std::time::Duration,
+) -> Result<(), Option<String>> {
     let mut args: Vec<OsString> = vec!["-n".into(), "-a".into(), "Claude".into()];
     if !is_default {
         // Both knobs, because neither is enough on its own. Claude 1.34493.1
@@ -60,7 +70,7 @@ pub fn launch_claude(dir: &Path, is_default: bool) -> Result<(), Option<String>>
         args.push("--args".into());
         args.push(prefixed("--user-data-dir=", dir));
     }
-    if run("/usr/bin/open", &args, secs(15)).ok {
+    if run("/usr/bin/open", &args, timeout).ok {
         Ok(())
     } else {
         Err(None)
@@ -106,14 +116,14 @@ fn probe_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn lsof_probes(files: &[PathBuf], pids: bool) -> Output {
+fn lsof_probes(files: &[PathBuf], pids: bool, limit: std::time::Duration) -> Output {
     let mut args: Vec<OsString> = Vec::with_capacity(files.len() + 2);
     if pids {
         args.push("-t".into());
     }
     args.push("--".into());
     args.extend(files.iter().map(|file| file.as_os_str().into()));
-    run("/usr/sbin/lsof", &args, secs(4))
+    run("/usr/sbin/lsof", &args, limit)
 }
 
 /// macOS hides process environments, so there is no way to ask a running Claude
@@ -134,13 +144,38 @@ fn singleton_lock_pid(dir: &Path) -> Option<String> {
 /// too, so the list is filtered down to the main binary; ending that takes its
 /// helpers with it.
 pub(crate) fn pids_for_profile(dir: &Path) -> Vec<String> {
-    let mut candidates = std::collections::BTreeSet::new();
+    let mut candidates = open_file_candidates(dir, secs(4));
     if let Some(pid) = singleton_lock_pid(dir) {
         candidates.insert(pid);
     }
+    claude_main_pids(candidates, secs(8))
+}
+
+/// As `pids_for_profile`, with `limit` on each of lsof and ps.
+pub(crate) fn pids_for_profile_timeout(dir: &Path, limit: std::time::Duration) -> Vec<String> {
+    let mut candidates = open_file_candidates(dir, limit);
+    if let Some(pid) = singleton_lock_pid(dir) {
+        candidates.insert(pid);
+    }
+    claude_main_pids(candidates, limit)
+}
+
+/// As `pids_for_profile`, from open files alone, `limit` on each of lsof and
+/// ps. A SingletonLock left behind can name a pid since reused by some other
+/// Claude; a process that has the profile's own files open cannot be anyone
+/// else's. For deciding what to quit.
+pub(crate) fn open_pids_for_profile_timeout(dir: &Path, limit: std::time::Duration) -> Vec<String> {
+    claude_main_pids(open_file_candidates(dir, limit), limit)
+}
+
+fn open_file_candidates(
+    dir: &Path,
+    limit: std::time::Duration,
+) -> std::collections::BTreeSet<String> {
+    let mut candidates = std::collections::BTreeSet::new();
     let probes = probe_files(dir);
     if !probes.is_empty() {
-        let Output { ok, out } = lsof_probes(&probes, true);
+        let Output { ok, out } = lsof_probes(&probes, true, limit);
         if ok {
             for line in out.lines().map(str::trim) {
                 if line.parse::<u32>().is_ok() {
@@ -149,6 +184,13 @@ pub(crate) fn pids_for_profile(dir: &Path) -> Vec<String> {
             }
         }
     }
+    candidates
+}
+
+fn claude_main_pids(
+    candidates: std::collections::BTreeSet<String>,
+    limit: std::time::Duration,
+) -> Vec<String> {
     if candidates.is_empty() {
         return vec![];
     }
@@ -158,7 +200,7 @@ pub(crate) fn pids_for_profile(dir: &Path) -> Vec<String> {
     let ps = run(
         "/bin/ps",
         &["-o", "pid=,comm=", "-p", &joined.join(",")],
-        secs(8),
+        limit,
     );
     ps.out
         .lines()
@@ -178,7 +220,43 @@ pub fn quit_profile(dir: &Path) -> Result<usize, String> {
         )
         .into());
     }
-    for pid in &pids {
+    terminate(&pids, secs(8))
+}
+
+/// As `quit_profile`, but only if the profile's files are still held by
+/// exactly the processes the caller decided about. Anything else — the one it
+/// saw already gone, a new one started since — is refused, never quit in its
+/// place. `proceed` is asked once more just before the request goes out.
+pub(crate) fn quit_profile_pids(
+    dir: &Path,
+    expected_pids: &[String],
+    proceed: &dyn Fn() -> bool,
+) -> Result<usize, String> {
+    let mut expected = expected_pids.to_vec();
+    expected.sort();
+    expected.dedup();
+    // Short throughout: this runs with the operation lock held, and an empty
+    // signed-out window answers at once.
+    let mut current = open_pids_for_profile_timeout(dir, std::time::Duration::from_secs(1));
+    current.sort();
+    current.dedup();
+    if expected.is_empty() || current != expected {
+        return Err(crate::locale::tr(
+            "Claude 进程已变化，未发送退出请求。",
+            "The Claude process changed. No quit request was sent.",
+        )
+        .into());
+    }
+    if !proceed() {
+        return Err(
+            crate::locale::tr("已取消退出请求。", "The quit request was cancelled.").into(),
+        );
+    }
+    terminate(&expected, std::time::Duration::from_millis(1_500))
+}
+
+fn terminate(pids: &[String], timeout: std::time::Duration) -> Result<usize, String> {
+    for pid in pids {
         let result = run(
             "/usr/bin/osascript",
             &[
@@ -188,7 +266,7 @@ pub fn quit_profile(dir: &Path) -> Result<usize, String> {
                 "ObjC.import('AppKit'); function run(args) { var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(args[0])); if (!app.terminate) throw new Error('Quit request declined'); }",
                 pid,
             ],
-            secs(8),
+            timeout,
         );
         if !result.ok {
             return Err(crate::locale::tr("Claude 未接受正常退出请求，请在 Claude 内完成任务后退出。", "Claude did not accept the quit request. Finish your work and quit normally in Claude.").into());

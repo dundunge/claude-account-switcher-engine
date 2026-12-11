@@ -74,6 +74,29 @@ function renderNav () {
 
 const section = (label, ...kids) => h('section', { class: 'stack', 'aria-label': label }, h('h2', { class: 'section-label' }, label), ...kids)
 
+// The saved answer goes into T.settings, not the closure's copy: a language
+// switch while saving rebuilds the page from T.settings, and the switch that
+// was clicked is gone by then — so the new one is painted again. Clicks can
+// overtake each other's answers; only the latest click's answer is kept —
+// counted outside the switch, so a rebuilt switch still outranks the old one.
+// The count goes to the backend too, which applies saves in its order; it
+// starts from the clock so a reopened settings window still counts upward.
+let relaunchSeq = 0
+function updateRelaunchToggle () {
+  const label = tr("Claude 自动更新后恢复原账号", "Restore active account after Claude auto-updates")
+  const sw = toggle(label, T.settings.restoreAfterClaudeUpdate !== false, async on => {
+    const id = relaunchSeq = Math.max(relaunchSeq + 1, Date.now())
+    const result = await api.setUpdateRelaunchRestore(on, id)
+    if (id !== relaunchSeq) return undefined
+    const saved = result.error ? !on : result.restoreAfterClaudeUpdate
+    if (result.error) toast(result.error, 'error')
+    else T.settings.restoreAfterClaudeUpdate = saved
+    if (!sw.isConnected) render()
+    return saved
+  })
+  return sw
+}
+
 const VIEWS = {
   usage () {
     return [h('div', { class: 'usage-page' }, quotaScheduleCard(T.schedule, T.savingSchedule, saveQuotaSchedule), quotaClockHint(),
@@ -93,7 +116,10 @@ const VIEWS = {
           })))),
       section(tr("启动", "Startup"), h('div', { class: 'card' },
         settingRow(tr("登录 Mac 时启动", "Launch at login"), tr("启动后隐藏窗口，可随时通过快捷键调出。", "Starts hidden, ready for your shortcut."),
-          toggle(tr("登录 Mac 时启动", "Launch at login"), s.openAtLogin, async on => (await api.setLoginItem(on)).openAtLogin)))),
+          toggle(tr("登录 Mac 时启动", "Launch at login"), s.openAtLogin, async on => (await api.setLoginItem(on)).openAtLogin)),
+        IS_MAC && settingRow(tr("Claude 自动更新后恢复原账号", "Restore active account after Claude auto-updates"),
+          tr("Claude 静默更新会落回默认目录并弹出登录页；开启后 CASE 会自动关闭该未登录窗口并重开刚更新的隔离账号。", "Silent Claude updates relaunch on the default folder without your login. CASE closes that blank window and reopens the isolated account that just updated."),
+          updateRelaunchToggle()))),
       section(tr("账号列表", "Account list"), h('div', { class: 'card' },
         settingRow(tr("排序", "Order"), tf("{0}–{1} 按列表顺序选择账号；排序改变时，数字快捷键也随之改变。", "{0}–{1} follow what you see, so recent order moves them too.", combo('1'), combo('9')),
           segmented(tr("排序", "Order"), [['yours', tr("手动顺序", "Your order")], ['recent', tr("最近使用优先", "Most recent first")]], s.sortByRecent ? 'recent' : 'yours', async v => {
