@@ -356,8 +356,11 @@ def usage(text, now):
         raise ProbeError('CLI_AUTH_REQUIRED')
     if any(s in lower for s in ('rate_limit_error', 'rate limited', 'too many requests')):
         raise ProbeError('CLI_RATE_LIMITED')
-    if any(s in lower for s in ('failed to load usage', 'error fetching usage')):
+    if any(s in lower for s in ('failed to load usage', 'error fetching usage',
+                                'could not refresh usage data', '(could not refresh)')):
         raise ProbeError('CLI_USAGE_UNAVAILABLE')
+    if 'showing last-known usage' in lower:
+        raise ProbeError('CLI_RATE_LIMITED')
     if any(s in lower for s in ('do you trust', 'quick safety check', 'ready to code here?')):
         raise ProbeError('CLI_WORKSPACE_TRUST_REQUIRED')
     if any(s in lower for s in ('choose the text style', 'select the text style', 'browser didn’t open')):
@@ -412,7 +415,7 @@ class UsageEvidence:
     """Keep only fixed official diagnostic markers; raw debug stays in memory."""
     def __init__(self):
         self.tail = b''
-        self.request = self.fresh = self.snapshot = self.failed = False
+        self.request = self.fresh = self.snapshot = self.failed = self.rate_limited = False
 
     def feed(self, data):
         lines = (self.tail + data).split(b'\n')
@@ -428,29 +431,191 @@ class UsageEvidence:
                 self.fresh = True
             if re.fullmatch(rb'Usage read answered from a snapshot \d+s old; endpoint not asked', message):
                 self.snapshot = True
+            if re.fullmatch(rb'fetchUtilization: 429 remembered for this bearer; not asking again for \d+s', message):
+                self.rate_limited = True
+            if message.startswith(b'Failed to load usage data:') and b'429' in message:
+                self.rate_limited = True
             if message.startswith((b'Usage fetch returned a fieldless or non-object body',
                                    b'Failed to load usage data:')):
                 self.failed = True
 
 
-def cached_observation_at(config, now):
-    # This is non-credential CLI bookkeeping, in the same identity metadata
-    # file already inspected above. Never turn its timestamp into "just now".
+def iso_timestamp_ms(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    text = re.sub(
+        r'\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)',
+        lambda m: '.' + m[1][:6].ljust(6, '0'),
+        text,
+    )
+    match = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?(.*)$', text)
+    if not match:
+        return None
+    normalized = (f'{int(match[1]):04}-{int(match[2]):02}-{int(match[3]):02}T'
+                  f'{int(match[4]):02}:{match[5]}:{match[6] or "00"}{match[7]}')
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    ms = int(round(parsed.timestamp() * 1000))
+    return ms if ms > 0 else None
+
+
+def structured_pct(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or not 0 <= value <= 100:
+        raise ProbeError('CLI_USAGE_UNRECOGNIZED')
+    return int(math.floor(float(value) + .5))
+
+
+def unscoped_limit(entry):
+    if not isinstance(entry, dict):
+        return False
+    scope = entry.get('scope')
+    if scope is None:
+        return True
+    return isinstance(scope, dict) and scope.get('model') is None and scope.get('surface') is None
+
+
+def structured_utilization(raw, at, now):
+    """Parse official CLI's cachedUsageUtilization.utilization payload."""
+    if not isinstance(raw, dict):
+        return None
+    fh = sd = fh_reset = sd_reset = None
+    five_hour = raw.get('five_hour')
+    if isinstance(five_hour, dict):
+        fh = structured_pct(five_hour.get('utilization'))
+        fh_reset = iso_timestamp_ms(five_hour.get('resets_at'))
+    seven_day = raw.get('seven_day')
+    if isinstance(seven_day, dict):
+        sd = structured_pct(seven_day.get('utilization'))
+        sd_reset = iso_timestamp_ms(seven_day.get('resets_at'))
+    limits = raw.get('limits')
+    if isinstance(limits, list):
+        for item in limits:
+            if not unscoped_limit(item):
+                continue
+            kind = str(item.get('kind') or '').strip().lower()
+            group = str(item.get('group') or '').strip().lower()
+            if kind == 'session' or group == 'session':
+                if fh is None:
+                    fh = structured_pct(item.get('percent'))
+                if fh_reset is None:
+                    fh_reset = iso_timestamp_ms(item.get('resets_at'))
+            elif kind in ('weekly_all', 'weekly') or (group == 'weekly' and kind != 'weekly_scoped'):
+                if sd is None:
+                    sd = structured_pct(item.get('percent'))
+                if sd_reset is None:
+                    sd_reset = iso_timestamp_ms(item.get('resets_at'))
+    if fh is None:
+        return None
+    observed_at = min(at, now)
+    return {
+        'at': observed_at,
+        'age': max(0, now - observed_at),
+        'source': 'claude-cli',
+        'fh': fh,
+        'sd': sd,
+        'fhResetAt': fh_reset,
+        'sdResetAt': sd_reset if sd is not None else None,
+        'fhResetText': None,
+        'sdResetText': None,
+        'fhResetEstimated': False,
+        'sdResetEstimated': False,
+    }
+
+
+def cached_usage_record(config):
+    """Read official CLI's non-credential cachedUsageUtilization for the bound account."""
     file = config / '.config.json'
     if not file.exists():
         file = config / '.claude.json'
     if file.is_symlink() or not file.is_file() or file.stat().st_size > 1024 * 1024:
-        return None
+        return None, None
     try:
         data = json.loads(file.read_text())
         cached, account = data.get('cachedUsageUtilization', {}), data.get('oauthAccount', {})
+        if not isinstance(cached, dict) or not isinstance(account, dict):
+            return None, None
         at = cached.get('fetchedAtMs')
-        if (cached.get('accountUuid') == account.get('accountUuid')
-                and isinstance(account.get('accountUuid'), str) and account['accountUuid']
-                and type(at) is int and 0 <= now - at < 60000):
-            return at
-    except (ValueError, AttributeError, TypeError):
+        account_uuid = account.get('accountUuid')
+        if (cached.get('accountUuid') == account_uuid
+                and isinstance(account_uuid, str) and account_uuid
+                and type(at) is int and at > 0):
+            raw = cached.get('utilization')
+            return at, (raw if isinstance(raw, dict) else None)
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
+    return None, None
+
+
+def cached_observation_at(config, now):
+    # This is non-credential CLI bookkeeping, in the same identity metadata
+    # file already inspected above. Never turn its timestamp into "just now".
+    at, _ = cached_usage_record(config)
+    return at if at is not None and 0 <= now - at < 60000 else None
+
+
+def evaluate_capture(config, text, now, start_ms, before_at, cache_at, evidence, state):
+    parsed = usage(text, now)
+    cur_at, cur_util = cached_usage_record(config)
+    fresh_record = (cur_at is not None and cur_util is not None and cur_at != before_at
+                    and (before_at is None or cur_at > before_at)
+                    and start_ms - 5000 <= cur_at <= now + 5000)
+    if fresh_record:
+        if state['fresh_seen_at'] is None:
+            state['fresh_seen_at'] = time.monotonic()
+        if time.monotonic() - state['fresh_seen_at'] >= .2:
+            if evidence.rate_limited:
+                raise ProbeError('CLI_RATE_LIMITED')
+            if evidence.failed:
+                raise ProbeError('CLI_USAGE_UNAVAILABLE')
+            structured = structured_utilization(cur_util, cur_at, now)
+            if structured is not None:
+                if parsed:
+                    for key in ('fhResetText', 'sdResetText'):
+                        if parsed.get(key):
+                            structured[key] = parsed[key]
+                return structured
+    if parsed:
+        key = (parsed['fh'], parsed['sd'], parsed['fhResetText'], parsed['sdResetText'])
+        if key != state['candidate_key']:
+            state['candidate_key'], state['candidate_at'] = key, time.monotonic()
+        if time.monotonic() - state['candidate_at'] >= 1.5:
+            if evidence.rate_limited:
+                raise ProbeError('CLI_RATE_LIMITED')
+            if evidence.failed:
+                raise ProbeError('CLI_USAGE_UNAVAILABLE')
+            if fresh_record:
+                structured = structured_utilization(cur_util, cur_at, now)
+                if structured is not None:
+                    for k in ('fhResetText', 'sdResetText'):
+                        if parsed.get(k):
+                            structured[k] = parsed[k]
+                    return structured
+            if evidence.fresh:
+                return parsed
+            if not evidence.request and cache_at is not None and 0 <= now - cache_at < 65000:
+                if cur_util is not None and cur_at == cache_at:
+                    structured = structured_utilization(cur_util, cache_at, now)
+                    if structured is not None:
+                        for k in ('fhResetText', 'sdResetText'):
+                            if parsed.get(k):
+                                structured[k] = parsed[k]
+                        return structured
+                if evidence.snapshot and 0 <= now - cache_at < 60000:
+                    parsed = usage(text, cache_at)
+                    parsed['age'] = now - cache_at
+                    return parsed
+            raise ProbeError('CLI_USAGE_UNAVAILABLE')
+    else:
+        state['candidate_at'], state['candidate_key'] = None, None
     return None
 
 
@@ -554,7 +719,9 @@ def capture_windows(binary, config, workspace, deadline):
     diagnostic, proc = WindowsDiagnostic(), None
     try:
         evidence, screen, chunks = UsageEvidence(), Screen(), queue.Queue()
-        cache_at = cached_observation_at(config, int(time.time() * 1000))
+        start_ms = int(time.time() * 1000)
+        before_at, _ = cached_usage_record(config)
+        cache_at = before_at if before_at is not None and 0 <= start_ms - before_at < 60000 else None
         proc = PtyProcess.spawn(cli_arguments(binary) + ['--debug-file', diagnostic.path, '/usage'],
                                cwd=str(workspace), env=environment(config, workspace), dimensions=(200, 160),
                                backend=str(Backend.ConPTY))  # pywinpty treats integer zero as unset.
@@ -565,7 +732,7 @@ def capture_windows(binary, config, workspace, deadline):
                 chunks.put(value)
                 if not value: return
         threading.Thread(target=reader, daemon=True).start()
-        candidate_at = candidate_key = None
+        state = {'candidate_at': None, 'candidate_key': None, 'fresh_seen_at': None}
         total, query_tail = 0, b''
         while time.monotonic() < deadline:
             debug = diagnostic.read()
@@ -581,20 +748,9 @@ def capture_windows(binary, config, workspace, deadline):
                 screen.feed(data)
             if total > 2 * 1024 * 1024: raise ProbeError('CLI_OUTPUT_LIMIT')
             now = int(time.time() * 1000)
-            parsed = usage(screen.text(), now)
-            if parsed:
-                key = (parsed['fh'], parsed['sd'], parsed['fhResetText'], parsed['sdResetText'])
-                if key != candidate_key: candidate_key, candidate_at = key, time.monotonic()
-                if time.monotonic() - candidate_at >= 1.5:
-                    if evidence.failed: raise ProbeError('CLI_USAGE_UNAVAILABLE')
-                    if evidence.fresh: return parsed
-                    if evidence.snapshot and not evidence.request and cache_at is not None and 0 <= now - cache_at < 60000:
-                        parsed = usage(screen.text(), cache_at)
-                        parsed['age'] = now - cache_at
-                        return parsed
-                    raise ProbeError('CLI_USAGE_UNAVAILABLE')
-            else:
-                candidate_at = candidate_key = None
+            resolved = evaluate_capture(config, screen.text(), now, start_ms, before_at, cache_at, evidence, state)
+            if resolved is not None:
+                return resolved
             if text == '' or not proc.isalive(): raise ProbeError('CLI_USAGE_UNRECOGNIZED')
         raise ProbeError('REFRESH_TIMEOUT')
     finally:
@@ -620,7 +776,9 @@ def capture(binary, config, workspace, deadline):
         os.mkfifo(debug_path, 0o600)
         debug_fd = os.open(debug_path, os.O_RDWR | os.O_NONBLOCK)
         evidence = UsageEvidence()
-        cache_at = cached_observation_at(config, int(time.time() * 1000))
+        start_ms = int(time.time() * 1000)
+        before_at, _ = cached_usage_record(config)
+        cache_at = before_at if before_at is not None and 0 <= start_ms - before_at < 60000 else None
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 200, 160, 0, 0))
         # The official CLI accepts /usage as its startup command. Waiting for
         # a shortcuts/help footer breaks when the renderer or footer changes.
@@ -630,7 +788,7 @@ def capture(binary, config, workspace, deadline):
         os.close(slave); slave = -1
         os.set_blocking(master, False)
         screen, total = Screen(), 0
-        candidate_at, candidate_key = None, None
+        state = {'candidate_at': None, 'candidate_key': None, 'fresh_seen_at': None}
         query_tail = b''
         while time.monotonic() < deadline:
             readable, _, _ = select.select([master, debug_fd], [], [], .08)
@@ -647,27 +805,10 @@ def capture(binary, config, workspace, deadline):
                     if b'\x1b[6n' in scan: os.write(master, b'\x1b[1;1R')
                     query_tail = scan[-3:]
                     screen.feed(data)
-            text = screen.text()
             now = int(time.time() * 1000)
-            parsed = usage(text, now)
-            if parsed:
-                key = (parsed['fh'], parsed['sd'], parsed['fhResetText'], parsed['sdResetText'])
-                if key != candidate_key: candidate_key, candidate_at = key, time.monotonic()
-                if time.monotonic() - candidate_at >= 1.5:
-                    if evidence.failed:
-                        raise ProbeError('CLI_USAGE_UNAVAILABLE')
-                    if evidence.fresh:
-                        return parsed
-                    if evidence.snapshot and not evidence.request and cache_at is not None:
-                        if 0 <= now - cache_at < 60000:
-                            parsed = usage(text, cache_at)
-                            parsed['age'] = now - cache_at
-                            return parsed
-                    # A failed official request can render an old persisted
-                    # quota as a fallback. Percentages alone are not success.
-                    raise ProbeError('CLI_USAGE_UNAVAILABLE')
-            else:
-                candidate_at, candidate_key = None, None
+            resolved = evaluate_capture(config, screen.text(), now, start_ms, before_at, cache_at, evidence, state)
+            if resolved is not None:
+                return resolved
             if proc.poll() is not None:
                 raise ProbeError('CLI_USAGE_UNRECOGNIZED')
         raise ProbeError('REFRESH_TIMEOUT')

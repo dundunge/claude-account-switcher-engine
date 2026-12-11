@@ -172,12 +172,38 @@ class ParserTests(unittest.TestCase):
 
     def test_errors_override_previously_rendered_percentages(self):
         for text, code in [('Failed to load usage data', 'CLI_USAGE_UNAVAILABLE'),
+                           ('Showing last-known usage 5m ago (could not refresh)', 'CLI_USAGE_UNAVAILABLE'),
+                           ('Could not refresh usage data', 'CLI_USAGE_UNAVAILABLE'),
+                           ('Showing last-known usage 5m ago (try again in 2m)', 'CLI_RATE_LIMITED'),
                            ('rate_limit_error', 'CLI_RATE_LIMITED'),
                            ('authentication_error', 'CLI_AUTH_REQUIRED'),
                            ('Do you trust the files in this folder?', 'CLI_WORKSPACE_TRUST_REQUIRED'),
                            ('Choose the text style', 'CLI_SETUP_REQUIRED')]:
-            with self.subTest(code=code), self.assertRaisesRegex(probe.ProbeError, code):
+            with self.subTest(code=code, text=text), self.assertRaisesRegex(probe.ProbeError, code):
                 probe.usage(PANEL + '\n' + text, 123)
+
+    def test_structured_utilization_supports_iso_resets_and_limits_array_without_scoped_leakage(self):
+        raw = {
+            'limits': [
+                {'kind': 'session', 'group': 'session', 'percent': 15,
+                 'resets_at': '2026-11-28T12:59:59.842193+00:00', 'scope': None, 'is_active': True},
+                {'kind': 'weekly_scoped', 'group': 'weekly', 'percent': 99,
+                 'resets_at': '2026-12-01T00:00:00Z', 'scope': {'model': {'display_name': 'Sonnet'}}},
+                {'kind': 'weekly_all', 'group': 'weekly', 'percent': 6,
+                 'resets_at': '2026-12-04T00:59:59.5+00:00', 'scope': None, 'is_active': False},
+            ],
+        }
+        value = probe.structured_utilization(raw, 1000, 1500)
+        self.assertEqual((value['fh'], value['sd']), (15, 6))
+        self.assertEqual(value['at'], 1000)
+        self.assertEqual(value['age'], 500)
+        self.assertFalse(value['fhResetEstimated'])
+        self.assertFalse(value['sdResetEstimated'])
+        self.assertEqual(value['fhResetAt'], int(round(datetime(2026, 11, 28, 12, 59, 59, 842193, tzinfo=timezone.utc).timestamp() * 1000)))
+        self.assertEqual(value['sdResetAt'], int(round(datetime(2026, 12, 4, 0, 59, 59, 500000, tzinfo=timezone.utc).timestamp() * 1000)))
+        evidence = probe.UsageEvidence()
+        evidence.feed(b'2026-11-28T01:00:00.000Z [DEBUG] fetchUtilization: 429 remembered for this bearer; not asking again for 60s\n')
+        self.assertTrue(evidence.rate_limited)
 
     def test_conflicting_or_out_of_range_numbers_are_refused(self):
         for bad in (PANEL.replace('21% used', '101% used'), PANEL.replace('21% used', '21% used\n22% used')):
@@ -477,6 +503,62 @@ sys.exit(subprocess.call([os.environ['BROWSER'], url]))
         data.pop('cachedUsageUtilization')
         (config / '.claude.json').write_text(json.dumps(data))
         (config / 'query-mode').write_text('snapshot')
+        with self.assertRaisesRegex(probe.ProbeError, 'CLI_USAGE_UNAVAILABLE'):
+            probe.probe(payload)
+
+    def test_fresh_structured_utilization_succeeds_even_when_cli_buffers_debug_fifo(self):
+        payload = self.account()
+        config = Path(payload['config'])
+        self.binary.write_text('''#!/usr/bin/python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+cfg_path = root / '.claude.json'
+cfg = json.loads(cfg_path.read_text())
+account = cfg['oauthAccount']
+if sys.argv[1:3] == ['auth', 'status']:
+    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty',
+                      'orgId': account['organizationUuid'], 'configDirectory': str(root)}))
+else:
+    cfg['cachedUsageUtilization'] = {
+        'fetchedAtMs': int(time.time() * 1000),
+        'accountUuid': account['accountUuid'],
+        'utilization': {
+            'five_hour': {'utilization': 15, 'resets_at': '2026-11-28T12:59:59.842193+00:00'},
+            'seven_day': {'utilization': 34, 'resets_at': '2026-12-02T04:59:59.566270+00:00'},
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg))
+    print('Current session\\n  15% used\\nResets in 3 hr\\nCurrent week (all models)\\n  34% used\\nResets Tue 9pm', flush=True)
+    time.sleep(20)
+''')
+        value = probe.probe(payload)
+        self.assertEqual((value['fh'], value['sd']), (15, 34))
+        self.assertFalse(value['fhResetEstimated'])
+        self.assertFalse(value['sdResetEstimated'])
+        self.assertIsNotNone(value['fhResetAt'])
+        self.assertIsNotNone(value['sdResetAt'])
+
+    def test_structured_short_snapshot_succeeds_without_debug_fifo_but_rejects_stale_unupdated_cache(self):
+        payload = self.account()
+        config = Path(payload['config'])
+        (config / 'query-mode').write_text('no-evidence')
+        data = json.loads((config / '.claude.json').read_text())
+        fresh_at = int(time.time() * 1000) - 25000
+        data['cachedUsageUtilization'] = {
+            'fetchedAtMs': fresh_at,
+            'accountUuid': 'account-1',
+            'utilization': {
+                'five_hour': {'utilization': 10, 'resets_at': '2026-11-28T12:59:59Z'},
+                'seven_day': {'utilization': 45, 'resets_at': '2026-12-02T04:59:59Z'},
+            },
+        }
+        (config / '.claude.json').write_text(json.dumps(data))
+        value = probe.probe(payload)
+        self.assertEqual(value['at'], fresh_at)
+        self.assertGreaterEqual(value['age'], 25000)
+        self.assertEqual((value['fh'], value['sd']), (10, 45))
+        data['cachedUsageUtilization']['fetchedAtMs'] = int(time.time() * 1000) - 120000
+        (config / '.claude.json').write_text(json.dumps(data))
         with self.assertRaisesRegex(probe.ProbeError, 'CLI_USAGE_UNAVAILABLE'):
             probe.probe(payload)
 
